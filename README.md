@@ -114,7 +114,7 @@ In the desktop app (`desktop/ankr`), Agentic Mode is the computer's own mode. De
   { "desktop": { "driver": "/path/to/cua-driver" } }
   ```
 
-  Then run `cua-driver kwin-capture on` once, for exact window pictures and activation on KWin. The node uses the driver's native Wayland backend under Wayland. Only UIs on the same machine see the desktop, unless `desktop.remote` is `true`. You may also want `cua-driver telemetry disable`.
+  Then run `cua-driver kwin-capture on` once, for exact window pictures and activation on KWin. For the agent to click and type in windows on Plasma, also run `desktop/kwin-helper/install.sh`. It builds Cua's KWin helper (its input gate lets the driver's input reach only the window it names) against your KWin with Nix, installs it in your user profile, and loads it. Run it again after a KWin upgrade; `--uninstall` removes it. The agents' `desktop` tool (status, windows, look, act) is offered whenever a desktop is configured. It sends one action per reply and says when input is unavailable. The node uses the driver's native Wayland backend under Wayland. Only UIs on the same machine see the desktop, unless `desktop.remote` is `true`. You may also want `cua-driver telemetry disable`.
 
 ## Agents and tools
 

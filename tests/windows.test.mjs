@@ -89,6 +89,16 @@ assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'type
 assert.equal(desk.isDesktopAct('{"op":"act"}') && !desk.isDesktopAct('{"op":"look"}'), true); checks++;
 assert.match(desk.inputReason('this compositor has no verified target-activation adapter', 'KDE'), /KWin helper \(kwin-target-helper\)[\s\S]*not a KDE or compositor setting/); checks++;
 assert.equal(desk.inputReason('no verified target-activation adapter', 'GNOME'), 'no verified target-activation adapter'); checks++;
+// On KDE with Cua's KWin helper loaded (protocol 2), input is available despite health_report's generic check.
+delete process.env.FAKE_CUA_INPUT; delete process.env.FAKE_CUA_REFUSE;
+process.env.XDG_CURRENT_DESKTOP = 'KDE'; process.env.ANKR_FAKE_KWIN_HELPER = '2';
+desk.setNodeDesktop(new Desktop({}, driver));
+assert.match(await desk.desktopTool({ op: 'status' }), /kwin_target_helper: loaded \(protocol 2\)[\s\S]*input \(click, type, keys\) works/); checks++;
+assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'key', key: 'Return' }), /^Sent key/); checks++;
+process.env.ANKR_FAKE_KWIN_HELPER = '0';
+desk.setNodeDesktop(new Desktop({}, driver));
+assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'key', key: 'Return' }), /KWin helper \(kwin-target-helper\)/); checks++;
+process.env.XDG_CURRENT_DESKTOP = 'TEST'; delete process.env.ANKR_FAKE_KWIN_HELPER;
 // The driver itself is the user's: agents can't run it from a command.
 assert.match(refusal('~/src/cua/cua-driver serve --grant existing-profile'), /desktop tool/); checks++;
 assert.match(refusal('CUA_DRIVER_RS_ENABLE_WAYLAND=1 nohup nix-shell -p at-spi2-core --run "cua-driver call list_windows"'), /desktop tool/); checks++;

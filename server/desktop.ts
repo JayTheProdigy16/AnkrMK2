@@ -8,7 +8,7 @@
  * Wayland backend (CUA_DRIVER_RS_ENABLE_WAYLAND=1) is needed to see Wayland windows, and
  * `cua-driver kwin-capture on` for exact window pictures and activation.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import type { DesktopConfig, DesktopWindow } from './types.ts';
 
 export type { DesktopConfig, DesktopWindow };
@@ -204,8 +204,16 @@ export class Desktop {
     const problems = [...r.text.matchAll(/❌\s*([\w-]+):\s*(.+)/g)].map((m) => ({ name: m[1], detail: m[2].trim() }));
     // On Wayland, input that cannot be bound to one window would go to whichever window has focus:
     // the driver refuses it, and so must we.
-    const input = problems.find((p) => /wayland_backend|input|libei|uinput|remote_desktop|x11_input/i.test(p.name));
-    const h: Health = { text: r.error ? `The desktop driver is not available: ${r.error}` : r.text.trim(), ok: !r.error, inputOk: !r.error && !input, inputWhy: r.error ?? (input && inputReason(input.detail)) };
+    let input = problems.find((p) => /wayland_backend|input|libei|uinput|remote_desktop|x11_input/i.test(p.name));
+    // health_report judges Wayland input by generic protocols only. On KDE the driver's input goes
+    // through Cua's KWin helper instead (its input gate binds input to one window): with the helper
+    // loaded, input works, and each call still says if it was refused.
+    let note = '';
+    if (input && /KDE/i.test(process.env.XDG_CURRENT_DESKTOP ?? '') && (await kwinHelper()) >= 2) {
+      input = undefined;
+      note = '\n  ✅ kwin_target_helper: loaded (protocol 2); input goes through its gate to one window. KDE may ask once to allow remote input.';
+    }
+    const h: Health = { text: r.error ? `The desktop driver is not available: ${r.error}` : r.text.trim() + note, ok: !r.error, inputOk: !r.error && !input, inputWhy: r.error ?? (input && inputReason(input.detail)) };
     this.healthCache = { at: Date.now(), h };
     return h;
   }
@@ -215,12 +223,22 @@ export class Desktop {
 
 interface Health { text: string; ok: boolean; inputOk: boolean; inputWhy?: string }
 
+/** The protocol of Cua's KWin helper if it is loaded in the running KWin (org.cua.KWinTarget), else 0. */
+export function kwinHelper(): Promise<number> {
+  if (process.env.ANKR_FAKE_KWIN_HELPER) return Promise.resolve(Number(process.env.ANKR_FAKE_KWIN_HELPER));
+  return new Promise((resolve) => {
+    execFile('busctl', ['--user', 'call', 'org.cua.KWinTarget', '/org/cua/KWinTarget', 'org.cua.KWinTarget', 'GetVersion'], { timeout: 3000 }, (err, out) => {
+      resolve(err ? 0 : Number(String(out).match(/^u\s+(\d+)/)?.[1] ?? 0));
+    });
+  });
+}
+
 /** Why input is off, in words that point at the real fix. On KDE Plasma (KWin) the driver binds
  *  input to one window only through Cua's KWin helper (kwin-target-helper); without it the only
  *  route is global input, which it refuses. That is the driver's gap, not a KDE setting. */
 export function inputReason(detail: string, desktop = process.env.XDG_CURRENT_DESKTOP ?? '') {
   if (/KDE/i.test(desktop) && /target-activation adapter|kwin-target-helper|input gate/i.test(detail))
-    return 'Cua Driver cannot send input to a single window on KDE Plasma: that needs its KWin helper (kwin-target-helper), which is not installed with this driver build. It is not a KDE or compositor setting. Without the helper, input would go to whichever window has focus, so the driver refuses it.';
+    return 'Cua Driver cannot send input to a single window on KDE Plasma: that needs its KWin helper (kwin-target-helper) loaded in KWin, and it is not. It is not a KDE or compositor setting. The user installs or rebuilds it with desktop/kwin-helper/install.sh in Ankr (needed again after a KWin upgrade). Without the helper, input would go to whichever window has focus, so the driver refuses it.';
   return detail;
 }
 
