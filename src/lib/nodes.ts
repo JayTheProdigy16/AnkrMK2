@@ -1,0 +1,364 @@
+/**
+ * Connections to Ankr nodes (ankrd instances). The UI can talk to many: the local one through the
+ * dev proxy, and remote ones (e.g. a GPU workstation over Tailscale) by URL + token.
+ * Exposed as an external store so only the components that show live stats re-render each second.
+ */
+import { useSyncExternalStore } from 'react';
+import type { MemoryChange, ChatEvent, ChatRequest, ClientMsg, FileContent, FileEntry, Job, JobRun, Policy, RunEvent, RunRequest, ServerMsg, Snapshot, Task } from '../../server/types';
+
+export interface NodeConn {
+  id: string;
+  /** '' = same origin (the dev proxy to the local ankrd). */
+  url: string;
+  token?: string;
+  name: string;
+  state: 'connecting' | 'online' | 'offline';
+  error?: string;
+  snap?: Snapshot;
+  /** Rolling history for sparklines: [cpu%, ...gpu util%] per second. */
+  history: { cpu: number[]; gpu: Record<string, number[]> };
+}
+
+interface Saved { id: string; url: string; token?: string; name?: string }
+const KEY = 'ankr.nodes';
+const HISTORY = 60;
+
+let nodes: NodeConn[] = [];
+const listeners = new Set<() => void>();
+/** Live socket per node, and the chat listeners waiting on it. */
+const sockets = new Map<string, WebSocket>();
+const chatHandlers = new Map<string, (e: ChatEvent) => void>();
+const stopped = new Set<string>();
+
+/** Live delivery uses a socket cursor. The pane records its own cursor as it applies those events. */
+type RunListener = (e: RunEvent, seen: number) => void;
+interface Follow { node: string; seen: number; on: RunListener }
+const follows = new Map<string, Follow>();
+
+/** Request/response calls (file listing and reading), keyed by request id. */
+const pending = new Map<string, { node: string; done: (m: ServerMsg) => void }>();
+
+/** Bumped whenever an agent may have changed workspace files, so the artifacts pane refreshes. */
+let filesVersion = 0;
+const fileListeners = new Set<() => void>();
+const FILE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch', 'run_command', 'run_tests', 'start_process', 'read_process', 'stop_process', 'publish_report']);
+
+const emit = () => { nodes = [...nodes]; listeners.forEach((l) => l()); };
+const patch = (id: string, p: Partial<NodeConn>) => {
+  nodes = nodes.map((n) => (n.id === id ? { ...n, ...p } : n));
+  emit();
+};
+
+function persist() {
+  localStorage.setItem(KEY, JSON.stringify(nodes.map(({ id, url, token, name }) => ({ id, url, token, name }))));
+}
+
+const wsUrl = (n: { url: string }) => {
+  if (!n.url) return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`;
+  return `${n.url.replace(/\/+$/, '').replace(/^http/, 'ws')}/api/ws`;
+};
+
+function connect(id: string, delay = 1000) {
+  const n = nodes.find((x) => x.id === id);
+  if (!n || stopped.has(id)) return;
+  const ws = new WebSocket(wsUrl(n));
+  sockets.set(id, ws);
+  const send = (m: ClientMsg) => ws.send(JSON.stringify(m));
+  ws.onopen = () => send({ t: 'hello', token: n.token });
+  ws.onmessage = (ev) => {
+    const m: ServerMsg = JSON.parse(ev.data);
+    if (m.t === 'ready') {
+      delay = 1000;
+      patch(id, { state: 'online', error: undefined, name: nodes.find((x) => x.id === id)?.name || m.node.name });
+      // Back after a disconnect: ask for whatever the node's runs did meanwhile.
+      const runs: Record<string, number> = {};
+      for (const [runId, f] of follows) if (f.node === id) runs[runId] = f.seen;
+      if (Object.keys(runs).length) send({ t: 'resume', runs });
+      readyHandlers.forEach((h) => h(id));
+    } else if (m.t === 'snap') {
+      const cur = nodes.find((x) => x.id === id);
+      if (!cur) return;
+      const push = (arr: number[] = [], v: number) => [...arr.slice(-(HISTORY - 1)), v];
+      const gpu = { ...cur.history.gpu };
+      for (const g of m.snap.host?.gpus ?? []) gpu[g.id] = push(gpu[g.id], g.util);
+      patch(id, { snap: m.snap, history: { cpu: push(cur.history.cpu, m.snap.host?.cpu.util ?? 0), gpu } });
+    } else if (m.t === 'chat') {
+      chatHandlers.get(m.id)?.(m.ev);
+    } else if (m.t === 'run') {
+      const f = follows.get(m.runId);
+      // A live event may arrive before a requested replay. Only consume the next event in order.
+      if (!f || f.node !== id || m.seq !== f.seen) return;
+      f.seen = m.seq + 1;
+      f.on(m.ev, f.seen);
+      // Finished: stop tracking it (a subagent's 'done' comes before its parent's, so this is safe).
+      if (m.ev.type === 'done' || m.ev.type === 'error') follows.delete(m.runId);
+      if (m.ev.type === 'tool' && m.ev.state !== 'running' && FILE_TOOLS.has(m.ev.name)) { filesVersion++; fileListeners.forEach((l) => l()); }
+    } else if (m.t === 'tasks') {
+      taskHandlers.forEach((h) => h(m.threadId, m.tasks));
+    } else if (m.t === 'schedules') {
+      schedules = { ...schedules, [id]: m.jobs };
+      schedListeners.forEach((l) => l());
+    } else if (m.t === 'schedRun' || m.t === 'schedDone') {
+      schedHandlers.forEach((h) => h(id, m.t === 'schedRun' ? 'began' : 'ended', m.job, m.run));
+    } else if (m.t === 'files' || m.t === 'file' || m.t === 'steer' || m.t === 'answer' || m.t === 'memory' || m.t === 'runlog' || m.t === 'schedOp' || m.t === 'mem' || m.t === 'tasksFor') {
+      pending.get(m.id)?.done(m);
+    }
+  };
+  ws.onclose = (ev) => {
+    if (sockets.get(id) !== ws) return;
+    sockets.delete(id);
+    // Requests in flight on this socket are gone (the node frees their slots); tell their panes.
+    for (const [cid, h] of chatHandlers) if (cid.startsWith(`${id}:`)) h({ type: 'error', message: 'connection to node lost' });
+    for (const p of pending.values()) if (p.node === id) p.done({ t: 'error', message: 'connection to node lost' });
+    if (stopped.has(id)) return;
+    patch(id, { state: 'offline', error: ev.reason || (ev.code === 1006 ? 'unreachable' : `closed (${ev.code})`) });
+    setTimeout(() => connect(id, Math.min(delay * 2, 15_000)), delay);
+  };
+}
+
+export function initNodes() {
+  if (nodes.length) return;
+  let saved: Saved[] = [];
+  try { saved = JSON.parse(localStorage.getItem(KEY) ?? '[]'); } catch { /* corrupt: start fresh */ }
+  if (!saved.length) saved = [{ id: 'local', url: '', name: '' }];
+  nodes = saved.map((s) => ({ ...s, name: s.name ?? '', state: 'connecting', history: { cpu: [], gpu: {} } }));
+  emit();
+  nodes.forEach((n) => connect(n.id));
+}
+
+export function addNode(url: string, token?: string, name?: string) {
+  const id = `n${Date.now().toString(36)}`;
+  nodes = [...nodes, { id, url: url.trim(), token: token?.trim() || undefined, name: name?.trim() ?? '', state: 'connecting', history: { cpu: [], gpu: {} } }];
+  persist();
+  emit();
+  connect(id);
+}
+
+export function removeNode(id: string) {
+  stopped.add(id);
+  sockets.get(id)?.close();
+  sockets.delete(id);
+  nodes = nodes.filter((n) => n.id !== id);
+  persist();
+  emit();
+}
+
+export function setPolicy(id: string, patch: Partial<Policy>) {
+  const ws = sockets.get(id);
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'policy', patch } satisfies ClientMsg));
+}
+
+export const getNodes = () => nodes;
+const subscribe = (l: () => void) => { listeners.add(l); return () => listeners.delete(l); };
+/** A stable boolean snapshot keeps telemetry ticks from rendering every composer. */
+export function useConnected(node?: string) {
+  return useSyncExternalStore(subscribe, () => nodes.some(n => (!node || n.id === node) && n.state === 'online' && sockets.get(n.id)?.readyState === WebSocket.OPEN));
+}
+
+export const useNodes = () => useSyncExternalStore(subscribe, getNodes);
+
+export const hasNode = () => nodes.some((n) => n.state === 'online');
+
+/**
+ * Pick a node for a request: online, with an engine up, least loaded, and preferring nodes without
+ * resource pressure for background work. Node-level schedulers do the fine-grained admission.
+ */
+function pickNode(priority: ChatRequest['priority']): NodeConn | undefined {
+  const score = (n: NodeConn) => {
+    const up = n.snap!.engines.filter((e) => e.state === 'up');
+    const limit = up.reduce((s, e) => s + e.limit, 0);
+    const busy = up.reduce((s, e) => s + e.slots.busy, 0) + n.snap!.jobs.filter((j) => j.state === 'queued').length;
+    const pressure = priority !== 'interactive' && n.snap!.pressure.length ? 1 : 0;
+    return pressure * 10 + busy / Math.max(1, limit);
+  };
+  const ready = nodes.filter((n) => n.state === 'online' && n.snap?.engines.some((e) => e.state === 'up'));
+  if (ready.length) return ready.sort((a, b) => score(a) - score(b))[0];
+  // No engine up anywhere: send it to a node whose engine is starting (or any online node). Its
+  // scheduler queues the run ("no engine running") and starts it when an engine comes up.
+  const online = nodes.filter((n) => n.state === 'online');
+  return online.find((n) => n.snap?.engines.some((e) => e.state === 'loading')) ?? online[0];
+}
+
+/**
+ * Start an agent run on a node. Runs live on the node: they keep going if this tab disconnects,
+ * and the UI catches up on reconnect. Pass `node` to continue a conversation where its history is.
+ * Returns the node id used, or null if none could take it.
+ */
+export function startRun(req: RunRequest, on: RunListener, node?: string): string | null {
+  const n = node ? nodes.find((x) => x.id === node && x.state === 'online') : pickNode(req.priority);
+  const ws = n && sockets.get(n.id);
+  if (!n || ws?.readyState !== WebSocket.OPEN) return null;
+  follows.set(req.runId, { node: n.id, seen: 0, on });
+  ws.send(JSON.stringify({ t: 'run', req } satisfies ClientMsg));
+  return n.id;
+}
+
+/**
+ * Follow a run this UI was showing before a reload, from event `seen` on. If the socket is already
+ * up, ask for the missed events now; otherwise the 'ready' handler does.
+ */
+export function follow(runId: string, node: string, seen: number, on: RunListener) {
+  follows.set(runId, { node, seen, on });
+  const ws = sockets.get(node);
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'resume', runs: { [runId]: seen } } satisfies ClientMsg));
+}
+
+/** Drop a deleted chat's history on its node (best effort: an offline node keeps it). */
+export function forgetThread(node: string, threadId: string, workspace?: string) {
+  const ws = sockets.get(node);
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'forget', threadId, workspace } satisfies ClientMsg));
+}
+
+/** Follow a run the node started on its own (a subagent), on the same node as its parent. */
+export function followRun(runId: string, parentRunId: string, on: RunListener) {
+  const parent = follows.get(parentRunId);
+  if (parent) follow(runId, parent.node, 0, on);
+}
+
+export function controlWorker(runId: string, action: 'pause' | 'resume' | 'priority', priority?: number) {
+  const f = follows.get(runId);
+  const ws = f && sockets.get(f.node);
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify({ t: 'control', runId, action, priority } satisfies ClientMsg));
+  return true;
+}
+
+export function stopRun(runId: string) {
+  const f = follows.get(runId);
+  const ws = f && sockets.get(f.node);
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify({ t: 'stop', runId } satisfies ClientMsg));
+  return true;
+}
+
+let chatSeq = 0;
+
+/** Stream a scheduled chat completion from the best node. Resolves when it finishes, fails or is aborted. */
+export function chat(req: ChatRequest, on: (e: ChatEvent & { node?: string }) => void, signal?: AbortSignal): Promise<void> {
+  const n = pickNode(req.priority);
+  const ws = n && sockets.get(n.id);
+  if (!n || ws?.readyState !== WebSocket.OPEN) {
+    on({ type: 'error', message: 'no node with a running engine' });
+    return Promise.resolve();
+  }
+  const id = `${n.id}:${(chatSeq++).toString(36)}`;
+  return new Promise((resolve) => {
+    const finish = () => { chatHandlers.delete(id); resolve(); };
+    chatHandlers.set(id, (e) => {
+      on({ ...e, node: n.name });
+      if (e.type === 'done' || e.type === 'error') finish();
+    });
+    signal?.addEventListener('abort', () => { ws.send(JSON.stringify({ t: 'cancel', id } satisfies ClientMsg)); finish(); }, { once: true });
+    ws.send(JSON.stringify({ t: 'chat', id, req } satisfies ClientMsg));
+  });
+}
+
+// ───────── workspace files (artifacts pane) ─────────
+
+function request<T>(node: string, msg: ClientMsg & { id: string }, pick: (m: ServerMsg) => T, timeoutMs = 15_000): Promise<T> {
+  const ws = sockets.get(node);
+  if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error('node offline'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pending.delete(msg.id); reject(new Error('node did not answer')); }, timeoutMs);
+    pending.set(msg.id, {
+      node,
+      done: (m) => {
+        clearTimeout(timer);
+        pending.delete(msg.id);
+        if (m.t === 'error') reject(new Error(m.message));
+        else if ('error' in m && m.error) reject(new Error(m.error));
+        else resolve(pick(m));
+      },
+    });
+    ws.send(JSON.stringify(msg));
+  });
+}
+
+let reqSeq = 0;
+export const listWorkspace = (node: string, workspace: string) =>
+  request(node, { t: 'files', id: `f${++reqSeq}`, workspace }, (m) => (m.t === 'files' ? m.files ?? [] : []) as FileEntry[]);
+export const readWorkspaceFile = (node: string, workspace: string, path: string) =>
+  request(node, { t: 'file', id: `f${++reqSeq}`, workspace, path }, (m) => (m.t === 'file' ? m.file : undefined) as FileContent);
+
+/**
+ * Add direction to a running agent. Resolves false when the run can no longer take it (it already
+ * finished): send the text as a new message instead.
+ */
+export function steerRun(runId: string, message: string): Promise<boolean> {
+  const f = follows.get(runId);
+  if (!f) return Promise.resolve(false);
+  return request(f.node, { t: 'steer', id: `s${++reqSeq}`, runId, message }, (m) => m.t === 'steer' && m.ok).catch(() => false);
+}
+
+/** Answer an agent's question. Empty answer = leave it to the agent. False if it was no longer waiting. */
+export function answerQuestion(runId: string, questionId: string, answer: string): Promise<boolean> {
+  const f = follows.get(runId);
+  if (!f) return Promise.resolve(false);
+  return request(f.node, { t: 'answer', id: `a${++reqSeq}`, runId, questionId, answer }, (m) => m.t === 'answer' && m.ok).catch(() => false);
+}
+
+/** Changes when agents may have written files; use as an effect dependency to refetch. */
+export function useFilesVersion() {
+  return useSyncExternalStore((l) => { fileListeners.add(l); return () => fileListeners.delete(l); }, () => filesVersion);
+}
+
+/**
+ * Run a memory command (/memory, /compact, /dream, …) on the node holding this chat, or the best
+ * available one (memory is per node). Resolves with Markdown to show. Dream can take minutes.
+ */
+export function memoryCommand(op: string, arg: string, threadId: string, node?: string): Promise<string> {
+  const n = node ? nodes.find((x) => x.id === node && x.state === 'online') : pickNode('interactive') ?? nodes.find((x) => x.state === 'online');
+  if (!n) return Promise.reject(new Error(node ? 'the node holding this chat is offline' : 'no node connected'));
+  return request(n.id, { t: 'memory', id: `m${++reqSeq}`, op, arg, threadId }, (m) => (m.t === 'memory' ? m.text ?? '' : ''), op === 'dream' || op === 'compact' ? 30 * 60_000 : 30_000);
+}
+
+/** A run's events (a subagent's conversation), from the node's memory or its saved log. */
+export function runLog(node: string, runId: string): Promise<{ events: RunEvent[]; title: string; live: boolean; seq: number }> {
+  return request(node, { t: 'runlog', id: `l${++reqSeq}`, runId }, (m) => {
+    if (m.t !== 'runlog') return { events: [], title: '', live: false, seq: 0 };
+    return { events: m.events ?? [], title: m.title ?? 'Subagent', live: !!m.live, seq: m.seq ?? 0 };
+  }, 30_000);
+}
+
+/** Only a new chat may move to a different node. Worker logs belong to the original node. */
+export function nodeFor(node?: string): string | undefined {
+  if (node) return nodes.find((x) => x.id === node && x.state === 'online')?.id;
+  return (pickNode('interactive') ?? nodes.find((x) => x.state === 'online'))?.id;
+}
+
+// ───────── scheduled work ─────────
+
+/** Scheduled jobs per node (the node sends the whole list on connect and on every change). */
+let schedules: Record<string, Job[]> = {};
+const schedListeners = new Set<() => void>();
+const schedHandlers = new Set<(node: string, kind: 'began' | 'ended', job: Job, run: JobRun) => void>();
+export const useSchedules = () => useSyncExternalStore((l) => { schedListeners.add(l); return () => schedListeners.delete(l); }, () => schedules);
+/** Scheduled runs starting and finishing, on any node (App wires this to panes and notifications). */
+export function onScheduled(h: (node: string, kind: 'began' | 'ended', job: Job, run: JobRun) => void) {
+  schedHandlers.add(h);
+  return () => { schedHandlers.delete(h); };
+}
+export function schedOp(node: string, op: 'pause' | 'resume' | 'run' | 'delete', jobId: string): Promise<void> {
+  return request(node, { t: 'schedOp', id: `j${++reqSeq}`, op, jobId }, () => undefined);
+}
+
+/** Memory pane requests (see MemoryPane). */
+export function memoryOp<T>(node: string, op: 'browse' | 'view' | 'diff' | 'restore', arg?: string): Promise<T> {
+  return request(node, { t: 'mem', id: `y${++reqSeq}`, op, arg }, (m) => (m.t === 'mem' ? m.data : undefined) as T, 30_000);
+}
+
+export function changeMemory(node: string, change: MemoryChange): Promise<string> {
+  return request(node, { t: 'mem', id: `y${++reqSeq}`, op: 'change', change }, (m) => (m.t === 'mem' ? String(m.data) : ''), 30_000);
+}
+
+// ───────── task lists ─────────
+
+const taskHandlers = new Set<(threadId: string, tasks: Task[]) => void>();
+const readyHandlers = new Set<(node: string) => void>();
+/** A chat's task list changed on a node (whichever run changed it). */
+export function onTaskList(h: (threadId: string, tasks: Task[]) => void) { taskHandlers.add(h); return () => { taskHandlers.delete(h); }; }
+/** A node (re)connected: catch up on what changed meanwhile. */
+export function onNodeReady(h: (node: string) => void) { readyHandlers.add(h); return () => { readyHandlers.delete(h); }; }
+export function fetchTaskLists(node: string, chats: { threadId: string; workspace: string }[]): Promise<Record<string, Task[]>> {
+  return request(node, { t: 'getTasks', id: `k${++reqSeq}`, chats }, (m) => (m.t === 'tasksFor' ? m.lists : {}), 20_000);
+}

@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-node/
+build/
+
+# Generated eval / benchmark results
+evals/
+
+# Logs
+*.log
+logs/
+
+# Environment files (keep the template)
+.env
+.env.*
+!.env.example
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Nix store links for the desktop app (rebuilt with nix-build)
+desktop/.electron
+desktop/.node

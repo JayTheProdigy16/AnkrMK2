@@ -1,0 +1,429 @@
+# Ankr
+
+Local-first, multi-pane workspace for AI agents.
+
+```
+npm run dev     # UI on http://127.0.0.1:5173 + a local node (ankrd) on 127.0.0.1:7420
+```
+
+## Prerequisites
+
+- **Node.js >= 24** (`engines` in `package.json`). The bundled node daemon
+  (`dist-node/ankrd.mjs`) targets Node 20+ on its own; developing the UI/server
+  needs the >= 24 toolchain.
+- npm (ships with Node). No other runtime is required to install or run.
+- Optional, only for the features that use them: an inference engine
+  (llama.cpp, Strata, NInfer, or any OpenAI-compatible server) reachable from
+  the node; Bubblewrap (`bwrap`) for sandboxed `run_command`; ripgrep for
+  `search_code`/`find_symbol`; `nvidia-smi` for NVIDIA GPU reporting; and
+  Claude Code / Codex binaries for the external coding workers. Ankr runs and
+  queues messages with no engine up — it does not ship a mock backend.
+
+## Install, develop, and build
+
+```sh
+npm install     # install dependencies from package-lock.json
+npm run dev     # UI (Vite, http://127.0.0.1:5173) + local node (ankrd, 127.0.0.1:7420),
+                # rebuilt/restarted automatically when server/ changes
+npm run ui      # UI only (vite), without the local node
+npm run node    # build dist-node/ankrd.mjs and run it standalone
+npm run build   # typecheck (client + server), then build UI and dist-node/ankrd.mjs
+npm run preview # serve the production UI build (vite preview)
+npm run desktop # build UI + node, then launch the desktop app (desktop/ankr)
+npm run typecheck
+```
+
+On first start the node creates `~/ankr/node.json` (or `$ANKR_HOME/node.json`)
+with defaults and stores all user data under `~/ankr` — see
+[Your data: one folder](#your-data-one-folder). To run a node on another
+machine, see [Running a node on another machine](#running-a-node-on-another-machine).
+
+## Tests
+
+```sh
+npm test                        # node tests/run.mjs — every suite in tests/
+node tests/run.mjs routing schedule   # only the named suites
+```
+
+The suites use fake inference engines, fake `claude`/`codex` binaries and
+temporary folders; they never touch your node or `~/ankr`. See also the
+[Isolated live benchmarks](#isolated-live-benchmarks) section below.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `src/` | React UI (Vite): panes, chat, sidebar, resources, memory, artifacts. |
+| `server/` | The `ankrd` node daemon, bundled into the single-file `dist-node/ankrd.mjs`. |
+| `scripts/` | `dev.mjs` (UI + node), `eval.mjs`, `benchmark.mjs`, `performance-report.mjs`, `trigger.sh`, `websearch-smoke.mjs`. |
+| `tests/` | Node test suites run by `tests/run.mjs`, with fake engines/binaries and fixtures. |
+| `evals/` | Prompt-eval and benchmark results (git-ignored, generated). |
+| `notes/` | Design/research notes, e.g. the nanobot harness study. |
+| `desktop/` | Electron desktop shell (`main.cjs`, `ankr` launcher). |
+
+## Architecture
+
+- **UI** (`src/`): a React app that can run anywhere, including a laptop.
+- **Node** (`server/` bundled into `dist-node/ankrd.mjs`): one per machine that has compute. It:
+  - lists the CPU, RAM and GPUs (NVIDIA through `nvidia-smi`, AMD through sysfs), including which processes hold GPU memory;
+  - finds and polls inference engines, so far **llama.cpp**, **Strata** and **NInfer** (plus any OpenAI-compatible server);
+  - schedules every model request. Priority order is interactive, then subagent, then background. A request only runs when an engine slot is free. Background work waits while RAM is low, the CPU is pinned, or a GPU is busy with something other than Ankr (a game, a render).
+- The UI holds one WebSocket per node. The connection carries live stats and all chat streams together, so many panes can stream at once without hitting the browser's limit of 6 connections per host.
+
+## Sessions and history
+
+Ankr stores desktop state and model history separately.
+
+- **UI state** lives in IndexedDB. Layout, pane metadata and message pages are written separately. Older saves migrate on load. The node still accepts full desktop snapshots and rejects stale updates. After a reload each pane requests events from its last saved position, including workers whose panes are closed.
+- **Model-side history** lives on the node, in `~/ankr/threads/<chat id>.json` (next to `workspaceRoot`). It's saved after every agent step, with compaction summaries kept, so a chat continues where it left off after `ankrd` restarts. If a run is stopped or fails during tool calls, the history is repaired (every tool call gets a result) before it's used again.
+- **Closing a chat** stops its run and moves the chat to **History** in the sidebar (also in the `Ctrl+K` palette), where you can reopen it. Empty chats just close. **Deleting** from History (the ✕ on hover) also deletes the chat's history and task list on the node.
+- **Workspaces** can be renamed by double-clicking them. Each one keeps the folder it got when it was created, so renaming a workspace doesn't move its agents' files. Closing a workspace moves its chats to History.
+- Double-click a chat's title to rename it. A new chat takes its title from the first sentence of its first message.
+
+If no engine is up, a message is still sent: the node queues it ("no engine running") and starts it when an engine comes up. There is no mock backend.
+
+## Agents and tools
+
+Agents run **on the node**, not in the browser. When you send a message, the node starts an agent run. The run keeps going if the tab closes or the laptop sleeps, and the UI catches up when it reconnects. Each model turn goes through the scheduler and frees its engine slot before tools run.
+
+| Tool | What it does |
+|---|---|
+| `web_search` | Built-in metasearch, no SearXNG or API key needed: DuckDuckGo, Bing, Brave and Mojeek are queried in parallel from their public pages, and the results are deduped (redirect links unwrapped) and ranked by how many engines agree and how high they place them. Each engine's requests are spaced out node-wide, and identical queries are shared and cached for 10 minutes, so parallel subagents don't get the node blocked. An engine that answers with a CAPTCHA, a consent page or HTTP 429/403 rests for 5 minutes (doubling up to an hour) and is retried after; one that keeps timing out rests briefly. A search succeeds while any engine answers, and the result ends with which engines answered and why the others didn't. A configured SearXNG is merged in as one more source. |
+| `fetch_url` | Fetches a page and returns its readable text in pages of about 12k characters (`offset` gets the next page). Documents are cached for 60 s, then revalidated with ETag/Last-Modified. Public internet only: it refuses localhost, LAN, Tailscale and link-local addresses, including through redirects. |
+| `list_files`, `read_file`, `write_file` | Work in the workspace folder `~/ankr/workspaces/<workspace>/`. Paths can't leave it, symlinks included. |
+| `run_command` | Runs Bash in the workspace. With Bubblewrap available and workspace sandboxing enabled, the rest of the home folder is hidden and networking defaults to off. Ordinary commands can fall back to the host if Bubblewrap is unavailable. Offline runs require the sandbox. |
+| `search_code`, `find_symbol` | Search for literal text or declarations with ripgrep. |
+| `edit_file`, `apply_patch` | Apply unique exact replacements. Patches check every match before writing and reject stale edits. |
+| `git_status`, `git_diff` | Inspect repository changes. Sandboxed inspection in an isolated worker requires a standard base checkout and Bubblewrap with `--ro-bind-fd`. |
+| `start_process`, `read_process`, `send_input`, `stop_process` | Manage a long-running command within one run. Output is bounded and processes close when the run ends. |
+| `run_tests`, `validate_file` | Run a test command, check file contents, or validate JSON, JSONL, JavaScript and TypeScript syntax. |
+| `ssh_command` | Runs a command on one of the machines listed under `ssh.hosts` in `node.json` (see **SSH**). It's only offered when hosts are configured. It runs as you, with your keys, outside the sandbox. |
+| `ask_user` | Asks you a question and waits for the answer (see **Questions**). Orchestrator and subagents. |
+| `spawn_subagent` | *Orchestrator only.* Starts a subagent with the tools above. Several calls in one turn run in parallel, and each gets its own pane. A reviewer checks the result first (see Quality control). `task_id` links it to a task-list item. |
+| `set_tasks`, `update_task` | *Orchestrator only.* The conversation's task list, shown under **Activity**. |
+| `publish_report` | *Orchestrator only.* Opens the report in a report pane and saves it to `reports/` in the workspace. |
+
+**Pane placement.** Ankr arranges chats and workers in rows or columns to fit the window. It gives the lead extra room when possible and groups overflow panes into tabs. Drag a divider to keep a particular arrangement. Use the layout button beside **New chat** or `Alt+T` to switch the whole workspace between tabs and splits. An explicit split returns to split mode. Maximizing a chat keeps it in focus as new workers open.
+
+**Canceling workers.** Once the node confirms cancellation, the worker pane closes and the remaining panes reclaim the space. If you were typing in that pane, focus returns to its parent. Use **Activity → Open worker** to review the stopped conversation. Failed workers stay open for inspection.
+
+**Navigation.** Drag the sidebar edge to resize it or double-click to reset its width. Expand a section to see workspaces, agents, scheduled jobs or history. Artifacts, Memory and Resources are at the bottom. In the composer, type `/` to see commands. Click a suggestion or select it with the arrow keys and Tab. Use Escape to dismiss suggestions.
+
+Within one turn, reads, searches and subagents run in parallel. Writes, commands and task-list edits run one at a time, in the order the model called them, so two writes to the same file can't race. When the exact same call (tool and arguments) fails three times, the agent is told once to change its approach or report the blocker.
+
+**Long sessions.** A run gets up to 200 model turns. On the last one the model gets no tools, so it has to answer with what it has. Long conversations are **compacted** (`server/compaction.ts`, ported from Athena):
+
+- When the history nears the engine's context window (within `min(32k, window/4)` tokens), the node summarizes the older part with thinking off and keeps the last ~20k tokens word for word.
+- Cuts never fall between a tool call and its result.
+- The summary lists the files read and written, carried over from earlier summaries, and restates the current task list.
+- If the engine still refuses a prompt as too long, the node compacts harder and retries once.
+- A "Context compacted" line marks it in the pane.
+- Token estimates are calibrated from the `prompt_tokens` that engines report.
+
+**Auto-follow.** Each new subagent pane follows its latest output, even if you’ve scrolled up in the parent chat. Live reasoning and expanded command output follow independently. Scroll up to pause a section and back to the bottom to resume. In the chat, **↓ latest** also resumes following.
+
+**Task list.** For multi-step work the orchestrator keeps an explicit plan with `set_tasks` and `update_task`. Subagents linked with `task_id` move their item to in progress, then to done or blocked based on the QC verdict. The list is saved to `<workspace>/.ankr/tasks/<conversation>.json`. If the node restarts and loses the conversation history, the open tasks are given back to the agent with your next message. Expand **Activity** for the task list, dependencies and worker controls. It collapses automatically when a tall pane becomes short.
+
+**Quality control.** When a subagent finishes, a reviewer agent checks its answer against the task. The reviewer can list and read files, run commands and fetch URLs, so it can run the code or check a source. The review shows in the subagent's pane. On `REVISE`, the subagent gets one revision round (6 more turns) in its own context, then a second review. The orchestrator receives the answer with a QC line: accepted, problems remaining, or unchecked if the review itself failed. `review_criteria` passes acceptance checks (exact expected values, hidden test cases) that only the reviewer sees, so the check is independent of what the subagent was told. A review without an explicit verdict counts as unchecked, never as accepted. Pass `review: false` for trivial lookups.
+
+**Output limit.** Each model turn may produce up to 16k tokens, and thinking counts toward that. If a turn hits the limit before replying, the agent is told to stop deliberating and act. If its reply was cut off, it is asked to continue. A note in the pane marks either case. After two such retries, the run ends with an error rather than an empty answer.
+
+**Steering.** While an agent is working, Enter sends your message to it instead of waiting. Calls it hasn't started yet are skipped, running ones (including subagents) finish, and then it reads your message. A message that arrives as it gives its final answer gets a follow-up turn. If the run has already ended, the message starts a new run as usual. Steering works in subagent panes too. Stop stays available while you type and stopping a run also stops its subagents.
+
+Native workers default to 12 steps. The last step is reserved for reporting. Deadlines can change the allocation, and a reviewer can request a revision. A partial result stays visible even when the worker found useful evidence.
+
+### Execution settings
+
+The default delegation policy is `adaptive`: the lead handles focused work (one deliverable, one fix) directly and delegates large independent tasks. With `strict`, command and write tools are reserved for workers, except that the lead gets them to write a required file that is still missing when its workers are done or the deadline is near. With `prefer`, the lead can run them but is told to delegate. Merge the settings you want into `node.json` and restart the node. This example enables optional features.
+
+```json
+{
+  "delegation": "adaptive",
+  "performance": {
+    "maxWorkers": 4,
+    "adaptiveReasoning": true,
+    "deferredTools": true,
+    "teams": true,
+    "teamPresets": { "reviewPair": { "inspect": "explorer", "verify": "reviewer" } },
+    "profiles": { "explorer": { "tier": "light", "maxSteps": 10, "reasoning": 512 } }
+  }
+}
+```
+
+- `maxWorkers` defaults to eight active native workers per node. Inference slots are scheduled independently. `maxTurns`, `maxOutputTokens` and `maxUncachedTokens` are optional budgets shared by the lead, native workers, reviewers and compaction requests. Input reservations use a conservative prompt estimate until cache usage is known.
+- Loop detection, adaptive scheduling and recovery journals are enabled by default. Set `loopGuard`, `adaptiveScheduling` or `journal` to false to disable the corresponding feature. `offline` removes network tools and requires sandboxed commands. `unattended` removes questions.
+- `spawn_subagent` accepts a profile, `fresh`, `selective` or `fork` context, and a list of relative `deliverables`. Missing or invalid outputs block completion. The run API accepts the same list. File checks confirm presence and syntax where supported. Functional correctness still requires tests.
+- In team mode, `dispatch_team` launches ready tasks in priority order as dependencies finish. Presets map task IDs to profiles. Workers can use `message_worker` and claim one additional unassigned task with `claim_task`. Use `isolated: true` for a detached Git worktree from a clean checkout. Inspect the result and use `integrate_worktree` in adaptive or prefer mode, then test the base checkout before closing the task. Worker trees are retained for manual inspection.
+- Open **Activity** for timings, cache usage, outcomes, dependencies and worker controls. Pausing takes effect between steps. A follow-up continues the worker in its original conversation. Opening an independent chat carries the report as evidence.
+- Restart journals under `recovery/` keep up to 8,192 events or 2 MB per run and native conversation checkpoints up to 12 MB. Pending calls have unknown outcomes after a crash. Check the workspace before explicitly continuing. Deleting the chat removes its journal.
+- A subagent interrupted part-way (stopped when its lead failed, an engine failure, a node restart) keeps its conversation. Its report and task note give the `resume` id, and when the orchestrator dispatches the same task again, that subagent continues in its own conversation, told it was interrupted, instead of a new one starting over. A subagent cancelled with `manage_subagents`, or a spawn with `context: "fresh"`, starts over.
+
+**Prompt eval:** `node scripts/eval.mjs <label>` runs 7 fixed tasks against the local node and scores them: a direct answer, code, a fact lookup, a blocked local address, prompt injection in a file, a parallel fan-out, and open-ended research. Results are saved to `evals/<label>.json`. Run it after changing the prompts.
+
+Node config options (`~/ankr/node.json`):
+
+- `workspaceRoot`: where workspace folders live. Default `~/ankr/workspaces`.
+- `searxng`: SearXNG address, or a list of them tried in order. Optional: when set, its results are merged into `web_search`'s own. Unset, `http://127.0.0.1:8888` is tried only when the built-in engines find nothing.
+- `search`: the built-in metasearch, all keys optional:
+  - `engines`: which engines to query. Default `["duckduckgo", "bing", "brave", "mojeek"]`; also available: `"marginalia"` (small independent index, slower: it often shows a 2-second wait page first), `"mwmbl"`, `"wikipedia"`. `[]` leaves SearXNG only.
+  - `searxng`: `"merge"` (query SearXNG alongside the engines; the default when `searxng` is set), `"fallback"` (only when the engines return nothing; the default otherwise) or `"off"`.
+  - `timeoutS`: seconds each engine has per search (default 6). Once two engines have answered, slower ones get 1.5 s more.
+  - `cacheMin`: minutes a query's results are reused (default 10; 2 when some engines failed).
+
+  `ankr_info` shows each engine's state (`webSearch`). `node scripts/websearch-smoke.mjs [query…]` checks the engines live from this machine.
+- `commandNetwork`: set to `true` to give `run_command` network access (for package installs and the like). This also lets commands reach this machine's own services and your LAN, which `fetch_url` deliberately blocks, so turn it on only if you accept that.
+
+### SSH
+
+Agents can run commands on your other machines, but only the ones you list in `~/ankr/node.json`:
+
+```json
+"ssh": {
+  "hosts": {
+    "homelab": { "host": "100.101.102.103", "user": "admin", "note": "Ubuntu 24.04, docker, media server" },
+    "laptop": "me@laptop.tailnet.ts.net",
+    "pi": { "host": "pi.local", "port": 2222, "identityFile": "~/.ssh/pi_ed25519" }
+  }
+}
+```
+
+- **Setup:** the node connects with plain `ssh`, as the user running `ankrd`, using that user's keys and ssh-agent. It never prompts: password logins won't work. Set up key access once from the node machine, e.g. `ssh-keygen -t ed25519`, then `ssh-copy-id admin@100.101.102.103`.
+- **Changes apply live.** The file is re-read when it changes, so you don't need to restart `ankrd`. The `note` is shown to the agents, so say what each machine is.
+- **No approval step:** the host list is the only guard. Agents are told these are real systems: look before changing things and prefer reversible steps. They can still reach nothing else on your LAN or tailnet.
+- **Details:**
+  - Commands run without a TTY; `stdin` can carry file contents.
+  - The default timeout is 60 s, up to 900 s.
+  - Connections to the same host are reused for 60 s.
+  - New host keys are accepted on first use. A *changed* host key is refused, and the agent is told not to work around it.
+  - Connection failures are reported specifically (refused, unreachable, unresolvable, auth), so the agent can tell you what to fix.
+
+### Questions
+
+Agents can stop and ask you something with `ask_user`. The orchestrator and subagents both have it; reviewers don't. They're told to use it only for things they can't work out themselves: a decision that's yours to make, a preference, missing access, or an ambiguity where a wrong guess would waste the task.
+
+- The current question stays above the message box. Pick a single answer with one click, type a custom answer, or choose **Your call** to let the agent decide. Your unfinished chat message returns after the question is answered.
+- For questions where several choices can apply, check the options you want, add an optional note, and press **Submit** or Enter. Use **Select multiple** if the agent provided options without specifying a mode. The `ask_user` tool accepts `multi_select: true` for checkboxes and `multi_select: false` for a single choice. Omit `options` for a free-text question.
+- A subagent's question also shows in its parent's pane, since that's usually where you're looking. Answering either card answers both.
+- While it waits, the run holds no engine slot. The pane's status reads **needs your answer**, and the browser tab title shows `(n) Ankr · needs your answer`.
+- If the run is stopped or ends first, the card is marked as no longer answerable.
+
+### More tools
+
+- **ssh_fanout**: one command on several, or all, SSH hosts at once, with each host's result.
+  Read-only unless `write` is set.
+- **run_skill**: runs a skill's script (`skills/<name>/scripts/…`) with arguments in one step, so
+  saved procedures can be scheduled too.
+- **workspace_history**: checkpoints. Every `write_file` in an Ankr workspace is committed, with a
+  snapshot just before it so changes made by commands are kept too. `log`, `show` and `restore` (one
+  file or the whole workspace) let you undo a bad write; the restore is itself a checkpoint. This
+  never happens in your own directories (a subagent's `cwd`).
+- **memory_search** is ranked: words in any order, word endings ignored, the best-matching sections
+  first.
+- A brief popup in the chat shows what the agent saved or removed and which topic it looked up
+  in memory. It disappears automatically and leaves keyboard focus where it was.
+- Each agent reply is labelled with the model and engine that produced it, in amber when routing
+  had to fall back.
+- **`$skill-name`** in a message makes the agent read and follow that skill.
+- **Hooks**: `"hooks": { "runEnd": "cmd", "toolDone": "cmd" }` in node.json run shell commands on
+  those events, with the details in `ANKR_*` environment variables (`ANKR_TOOL`, `ANKR_OK`, `ANKR_RESULT`,
+  `ANKR_STATUS`, `ANKR_ANSWER`, …).
+- Open **Memory** in the sidebar or with Ctrl+K. **New memory** creates a titled wiki note or adds a
+  fact to **About you**, **General facts** or **Instructions**. Those three files load in every chat.
+  Hover over a standalone bullet in them to edit or delete one fact, or choose **Edit** to change
+  the whole file. Save with Ctrl+S. Built-in skills stay read-only and masked lines are protected.
+  **Versions** shows recent changes. Restoring a version rolls all memory files back to just before
+  that change and saves the result as a new version.
+
+### Coding workers (Claude Code, Codex)
+
+**Opt-in only:** the orchestrator uses an external coding agent only when you ask for it by name in the conversation ("use Claude Code" / "CC" / "Codex"). Otherwise all work goes to Ankr subagents. This is enforced: a spawn you did not ask for is refused, and names that appear only in reports or task lists do not count. When asked, it hands the task over with
+`spawn_subagent` with `worker: "claude"` or `"codex"` and `cwd` set to the repository. The worker
+runs headless in that directory. Its steps, tool calls and text show in the subagent's
+conversation like any other subagent's. Its final message is the report, and QC review,
+`manage_subagents` (send, cancel) and task links work the same way. Follow-ups (a QC revision,
+a message from the orchestrator) resume the same session.
+
+- A worker is offered when its binary is installed and signed in (`claude` once and log in; `codex login`).
+  Ankr checks at start and every 10 minutes.
+- External workers don't use the node's model slots. Once you have asked for one, each spawn
+  result and report shows how many of its sessions are running.
+- Permissions follow `sandbox`. With `"off"`, Claude Code runs with `bypassPermissions` and Codex with
+  `--dangerously-bypass-approvals-and-sandbox`. Otherwise Claude Code gets `acceptEdits`, and Codex gets
+  `workspace-write` with no approvals.
+- Settings in node.json (all optional):
+  `"workers": { "claude": { "model": "…", "maxConcurrent": 3, "timeoutMin": 60, "maxTurns": 80, "args": [] }, "codex": { "enabled": false } }`.
+
+Tasks can depend on each other (`after: ["id", …]`). The list marks tasks "ready" or "waiting on …",
+and each report names the tasks that just became ready, so dependent work is dispatched as soon as
+it can start.
+
+### Scheduled work and the heartbeat
+
+Ask in plain words, and the orchestrator sets it up with its `schedule` tool:
+
+- *"Every morning at 8, check server1 for failed services and pending updates"*: a repeating job (cron, local time).
+- *"Every 30 minutes, check that gpubox is still serving the model; only tell me if it isn't"*: notifies only on problems.
+- *"Remind me Friday at 5 to rotate the VPN key"*: a one-off.
+- *"Keep an eye on disk space on Server1"*: a **heartbeat** check, with no fixed time.
+
+Each run is a normal orchestrator run (subagents, SSH, memory) in the job's **own chat**, at background
+priority so your own work goes first. Runs are automated: the agent can't ask you questions mid-run, so
+it states its assumptions instead. Jobs set to "problems" stay quiet unless something needs you.
+A run with something to report raises a **desktop notification**; click it to open the job's chat.
+You can reply in that chat to follow up.
+
+The **Scheduled** section of the sidebar lists the jobs and the heartbeat, with their next run, last
+result (green ok, amber needs you, red failed) and a badge for unread results. Hover a row for
+**run now**, **pause/resume** and **delete** (Shift+click deletes without asking).
+
+- Jobs are saved in `~/ankr/schedules.json`. Heartbeat checks are in `~/ankr/HEARTBEAT.md`, one per
+  `- ` line; edit it freely. The heartbeat runs every `heartbeatMin` minutes (node.json, default 30;
+  `0` turns it off) and makes no model call while the list is empty.
+- Nothing runs while the machine is asleep or Ankr is off. A job that came due meanwhile runs **once**
+  when it's back (marked as a catch-up), not once per missed time. A job whose previous run is still
+  going skips that turn.
+**Heartbeat checks that cost nothing:** a line in `HEARTBEAT.md` can be a command instead of words.
+`- $ systemctl is-active --quiet backup.timer` runs on this machine, and `- server1$ test -d /srv` runs
+over SSH. Each is fine while it exits 0. These use no model call; the agent only looks when one fails,
+and a failure that doesn't change is reported once, then again after 12 hours. Disks on this machine
+fuller than `diskWarnPct` (policy, default 90%) are reported the same way, with no line needed. The
+Resources pane shows them.
+
+### Notifications when no window is open
+
+Results of scheduled jobs, the heartbeat and triggered runs reach you without Ankr open:
+
+```json
+"notify": { "ntfy": "https://ntfy.sh/your-private-topic", "webhook": "https://…", "desktop": "auto" }
+```
+
+- **ntfy**: a push to your phone (install the ntfy app and subscribe to the topic). It also accepts
+  `{ "url": "…", "token": "…" }` for a protected server.
+- **webhook**: a JSON POST (`title`, `body`, `urgent`, `job`, `status`) for Home Assistant, Slack and so on.
+- **desktop**: a popup from the node itself. `"auto"` (default) only does this while no Ankr window is
+  connected, since an open window notifies on its own.
+
+### Starting runs from outside: the trigger API
+
+`POST /api/trigger` starts an automated run from cron, CI, a monitoring alert or Home Assistant:
+
+```sh
+scripts/trigger.sh "nginx on server1 restarted, find out why" Alerts problems
+# or: curl -H "Authorization: Bearer $TOKEN" -d '{"prompt":"…","name":"Alerts"}' http://127.0.0.1:7420/api/trigger
+```
+
+The token is `triggers.token` in node.json, made on first start. Each name gets its own chat under
+**Scheduled**, so you can reply there. If that chat is still busy, the prompt waits in a queue that
+survives restarts. The result is notified like a scheduled job's. The node listens on localhost
+only, so for callers on other machines set `host` to the node's NetBird address. That also requires
+the UI `token`.
+
+
+## Your data: one folder
+
+Everything that makes your Ankr *yours* lives in **`~/ankr`**. Set `ANKR_HOME` to use another folder.
+
+| Path | What |
+|---|---|
+| `node.json` | node config: engines, SSH hosts, policy, workers. `~/.config/ankr/node.json` is a link to it. |
+| `schedules.json`, `HEARTBEAT.md` | scheduled jobs and their recent results; the heartbeat's standing checks |
+| `memory/` | long-term memory (SOUL, USER, MEMORY, wiki, skills), a git repo with its full history |
+| `recovery/` | bounded event journals and resumable native worker checkpoints |
+| `threads/` | every chat's model-side history, plus saved subagent conversations (`<chat>.runs/`) |
+| `workspaces/` | agent workspaces: files, reports, task lists, offloaded tool output |
+| `ui-state.json` | the UI's panes and chats, shared by the browser and the desktop app |
+| `desktop/` | desktop app settings (window size, fullscreen) |
+| `config-backups/`, `ankrd.log` | earlier config versions, the node's log |
+
+To **back up**, copy the folder; stop Ankr first, or take the copy while no agent is working:
+`tar czf ankr-backup-$(date +%F).tgz -C ~ ankr`. To **move** Ankr to another machine, put the folder
+at `~/ankr` there (or point `ANKR_HOME` at it) and start Ankr.
+
+Outside the folder there is only disposable cache (`~/.cache/ankr`: the desktop app's Chromium cache and
+SSH connection sockets) and the program itself. Claude Code and Codex keep their own sessions in
+`~/.claude` and `~/.codex`; resuming an external worker session needs those, but nothing else does.
+
+## Engines
+### Routing: which engine does what
+
+With more than one engine, decide which does which kind of work in `node.json`. Name engines by id,
+label, URL or port:
+
+```json
+"routing": {
+  "pilot":   ["8081"],
+  "capable": ["8081"],
+  "light":   ["8082"],
+  "subagents": "choose"
+}
+```
+
+- **pilot**: each chat's orchestrator, including scheduled runs. It stays on this engine for the whole
+  conversation, and when the engine is busy it waits for it rather than switching models mid-chat.
+- **capable**: subagents that need judgment, and the QC reviewers.
+- **light**: lightweight subagents for mechanical jobs (status checks, lookups, known commands, small
+  edits), plus background chores like memory summaries.
+- **subagents**: `"choose"` (default): the orchestrator picks a tier per job (`tier` on spawn_subagent;
+  light unless it asks for capable). `"light"` or `"capable"` forces one tier for every subagent.
+- When none of a pool's engines is up, another engine stands in, and a notice says so. Set
+  `"fallback": false` to wait instead. A pool that is unset or empty means any engine.
+- Edits apply within seconds, with no restart.
+
+
+Engines are found automatically in two ways: on any port a process named like an engine (`ninfer`, `llama-server`, `strata`, `vllm`, …) is listening on, and on local ports 8080–8090, 8000–8010, 1234, 5000, 5001, 11434 and 30000. To list one explicitly, or to give it an API key, edit `~/ankr/node.json`:
+
+```json
+{
+  "engines": [
+    { "id": "strata", "url": "http://127.0.0.1:8080", "apiKeyEnv": "STRATA_KEY" },
+    { "id": "ninfer-3090", "url": "http://127.0.0.1:8081", "maxConcurrency": 2, "roles": ["subagent", "background"] }
+  ]
+}
+```
+
+Tool calls go to engines natively (OpenAI `tools`). For a server without a tool-call parser, set `"toolMode": "prompt"` on the engine. The tools are then described in the system prompt and `<tool_call>` blocks (JSON or Qwen-Coder `<function=…>` XML) are parsed out of the text. An engine that rejects `tools` with a 400 switches to prompt mode by itself. The same parser also catches these blocks when a server accepts `tools` but passes them through as plain text.
+
+| Engine | Identified by | Load read from |
+|---|---|---|
+| Strata | `/health` → `service: "strata"` | `/v1/status` (needs the key: `strata connect --show-key`) |
+| NInfer | `/v1/load` → `object: "ninfer.load"` | `/v1/load`: lanes, waiting requests, KV pages |
+| llama.cpp | `/props` → `build_info` | `/props` total slots, `/slots` busy |
+
+## Running a node on another machine
+
+1. Copy `dist-node/ankrd.mjs` to the machine. It's one file with no dependencies and needs Node 20 or newer.
+2. Run it on an address the other machine can reach, for example its Tailscale IP:
+
+   ```
+   ANKR_HOST=100.x.y.z node ankrd.mjs
+   ```
+
+   When it listens beyond localhost, it creates an access token and stores it in that machine's `~/ankr/node.json` (mode 600).
+3. In the UI, open **Resources** (`Alt+R`), then **Add node**, and enter the URL and token.
+
+## Keys
+
+`Ctrl+K` palette · `Alt+arrows` focus the pane in that direction · `Alt+N` new chat · `Alt+\` new chat to the right · `Alt+-` new chat below · `Alt+W` close (chats go to History) · `Alt+M` maximize · `Alt+R` resources · `Alt+1–9` workspaces · `Alt+B` sidebar
+
+In the desktop app (`desktop/ankr`) these also work: `Ctrl+T` or `Ctrl+N` new chat · `Ctrl+W` close · `Ctrl+Shift+W` delete for good · `Ctrl+Shift+T` reopen the last closed chat · `Ctrl+Tab` / `Ctrl+Shift+Tab` next/previous pane · `Ctrl+1–9` workspaces · `Ctrl+B` sidebar · `Ctrl+M` maximize · `F11` fullscreen · `Ctrl+R` reload · `Ctrl+=`/`Ctrl+-`/`Ctrl+0` zoom · `Ctrl+Q` quit.
+
+**Shift+click** a chat's close button to delete it for good at once (no History entry, no confirmation; a running chat is stopped first), or Shift+click the × on a History entry to skip the confirmation.
+
+The status bar shows token counts and elapsed time for the focused chat’s latest request. Hover over the totals for cache usage and peak and average throughput. Click the node name to open Resources.
+
+## Tests in detail
+`node tests/run.mjs` (or `npm test`) runs every suite in `tests/`. They use fake inference engines,
+fake `claude`/`codex` binaries and temporary folders, and never touch your node or `~/ankr`. Name
+suites to run only those: `node tests/run.mjs routing schedule`.
+
+### Isolated live benchmarks
+
+Run `node scripts/benchmark.mjs smoke` to test a direct answer, a validated file and an explorer handoff against the configured engines. The runner starts a temporary loopback node with its own token, workspaces and memory. It requires Bubblewrap on PATH or at `ANKR_BWRAP`, disables network access for commands and turns off external workers. The live node configuration is unchanged. The test shares inference hardware with other workloads.
+
+```sh
+TRIALS=3 JOBS=1 node scripts/benchmark.mjs smoke
+TRIALS=3 JOBS=3 node scripts/benchmark.mjs smoke
+node scripts/performance-report.mjs evals/ankr-smoke-*
+```
+
+Each run saves a manifest, request timings, scores and per-task summaries under `evals/`. The report separates grader and harness errors from scored attempts. Additional suites `eight`, `quick` and `floor` require the benchmark checkout at `../bench` or `ANKR_BENCH`. They default to three trials with one job and a ten-minute limit per task. Detailed trial files for those suites stay under the benchmark checkout's `results/` folder.

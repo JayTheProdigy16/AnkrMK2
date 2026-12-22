@@ -1,0 +1,1 @@
+{"busy": false, "queued": 0, "phase": null, "prompt_tokens": 19995, "generated": 0, "path": "/v1/chat/completions", "prompt_ms": null, "decode_ms": null, "decoded": null, "passes": null, "windows": null, "window_tokens": null, "max_tokens": 16384, "slot": null, "reused": null, "thread": 140475530995392, "api": "openai", "model": "example-moe"}
