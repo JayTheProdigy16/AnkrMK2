@@ -82,6 +82,27 @@ Ankr stores desktop state and model history separately.
 
 If no engine is up, a message is still sent: the node queues it ("no engine running") and starts it when an engine comes up. There is no mock backend.
 
+## Two modes: Desktop and Agentic
+
+Ankr shows your work in one of two modes. In **Desktop Mode** you arrange chats and workers in panes. In **Agentic Mode** the conversation has the screen, and the agent's work is shown beside it as it happens. Switch with **Super+A** or **Alt+A**, with **Agentic** in the top bar or **Desktop** at the top right, or from the `Ctrl+K` palette. A mode is only a view: runs, workers and the pane layout carry on unchanged, and the mode you used last comes back after a reload. The layout is inspired by [Veda](https://github.com/vahmoh/Veda)'s Agentic Mode. The code is Ankr's own; nothing is copied from Veda.
+
+Agentic Mode moves between three layouts:
+
+- **Quiet**: nothing said yet. The ring, a greeting, the field and a few starters.
+- **Talking**: the conversation in the middle of the screen.
+- **Working**: the conversation at the left and the **stage** at the right.
+
+| Part | What it is |
+|---|---|
+| The ring | The agent. It breathes while ready, a light runs round it while it thinks or works, it glows while it answers, and it turns amber while it waits for you. The line under its name says which. |
+| The thread | What you wrote, each tool call as a **step** ("Files · Write notes/plan.md", "Web · Search “…”", "Workers · Compare crates") with a spinner, tick or cross, and the answers. Click a step to see its output. **watch** opens a worker, and **open** opens a file it wrote. |
+| The field | Type anywhere on the screen and it goes here. Enter sends. While the agent works, Enter steers it and **Esc** stops it. Slash commands work as in a chat pane. A question from `ask_user` waits at the end of the thread, where you answer it. |
+| The stage | Up to five live previews of what the conversation works on: its workers (current step, recent steps, output), the files it wrote, the commands still running and its reports. Live work comes first and each one is ticked when done. Click one to bring it **in front** as a real pane you can use. **Back** or **Esc** sends it back. |
+| The shelf | Everything open in the workspace. A conversation pill switches the thread to that chat. Any other pill brings that pane in front. |
+| The status | Date and time, how many agents are working, the node's engines (opens Resources), the palette, and **Desktop**. |
+
+The conversation is the chat you choose on the shelf. Otherwise it is the focused chat, or the newest one. **New** starts a fresh one with your next message. Files, Memory and Resources opened in Agentic Mode come in front on the stage.
+
 ## Agents and tools
 
 Agents run **on the node**, not in the browser. When you send a message, the node starts an agent run. The run keeps going if the tab closes or the laptop sleeps, and the UI catches up when it reconnects. Each model turn goes through the scheduler and frees its engine slot before tools run.
@@ -403,7 +424,7 @@ Tool calls go to engines natively (OpenAI `tools`). For a server without a tool-
 
 ## Keys
 
-`Ctrl+K` palette · `Alt+arrows` focus the pane in that direction · `Alt+N` new chat · `Alt+\` new chat to the right · `Alt+-` new chat below · `Alt+W` close (chats go to History) · `Alt+M` maximize · `Alt+R` resources · `Alt+1–9` workspaces · `Alt+B` sidebar
+`Super+A` / `Alt+A` Desktop or Agentic Mode · `Esc` (Agentic Mode) stop the agent, or send the pane in front back · `Ctrl+K` palette · `Alt+arrows` focus the pane in that direction · `Alt+N` new chat · `Alt+\` new chat to the right · `Alt+-` new chat below · `Alt+W` close (chats go to History) · `Alt+M` maximize · `Alt+R` resources · `Alt+1–9` workspaces · `Alt+B` sidebar
 
 In the desktop app (`desktop/ankr`) these also work: `Ctrl+T` or `Ctrl+N` new chat · `Ctrl+W` close · `Ctrl+Shift+W` delete for good · `Ctrl+Shift+T` reopen the last closed chat · `Ctrl+Tab` / `Ctrl+Shift+Tab` next/previous pane · `Ctrl+1–9` workspaces · `Ctrl+B` sidebar · `Ctrl+M` maximize · `F11` fullscreen · `Ctrl+R` reload · `Ctrl+=`/`Ctrl+-`/`Ctrl+0` zoom · `Ctrl+Q` quit.
 

@@ -31,3 +31,10 @@ export const Folder = (p: P) => (<svg {...base(p)}><path d="M3 7V5a1 1 0 0 1 1-1
 export const Memory = (p: P) => (<svg {...base(p)}><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 4 16 4 16 0v-13M4 12c0 4 16 4 16 0"/></svg>);
 
 export const ArrowUp = (p: P) => (<svg {...base(p)}><path d="M12 20V4m-7 7 7-7 7 7"/></svg>);
+export const Terminal = (p: P) => (<svg {...base(p)}><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/></svg>);
+export const Globe = (p: P) => (<svg {...base(p)}><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>);
+export const Clock = (p: P) => (<svg {...base(p)}><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>);
+export const Monitor = (p: P) => (<svg {...base(p)}><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>);
+export const Ring = (p: P) => (<svg {...base(p)}><circle cx="12" cy="12" r="7.5" strokeWidth={2.6}/></svg>);
+export const Lock = (p: P) => (<svg {...base(p)}><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>);
+export const Back = (p: P) => (<svg {...base(p)}><path d="M5 12h14M5 12l5-5M5 12l5 5"/></svg>);

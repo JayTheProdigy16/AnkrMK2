@@ -9,7 +9,7 @@ import { PaneHeader } from './PaneHeader';
 import { RunActivity } from './RunActivity';
 import * as I from './Icons';
 
-const COMMANDS = [
+export const COMMANDS = [
   { cmd: '/research', hint: 'fan out subagents and compile a report' },
   { cmd: '/spawn', hint: 'hand a task to a single subagent' },
   { cmd: '/report', hint: 'alias for /research' },
@@ -333,8 +333,8 @@ const MessageView = memo(function MessageView({ m, paneId, ws }: { m: Message; p
   );
 });
 
-type Reply = NonNullable<Question['draft']>;
-interface QuestionControls {
+export type Reply = NonNullable<Question['draft']>;
+export interface QuestionControls {
   reply: Reply;
   editAnswer: (patch: Partial<Reply>) => void;
   answer: (text: string) => void;
@@ -344,7 +344,7 @@ interface QuestionControls {
 }
 
 /** Pin only the active question. Answered and expired questions stay in the transcript. */
-function QuestionCard({ q, controls }: { q: Question; controls?: QuestionControls }) {
+export function QuestionCard({ q, controls }: { q: Question; controls?: QuestionControls }) {
   const answered = q.answer !== undefined;
   const options = q.options ?? [];
   const multiple = controls?.reply.multiple;

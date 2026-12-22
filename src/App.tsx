@@ -12,6 +12,7 @@ import { wsFolder } from './lib/store';
 import { CommandPalette } from './components/CommandPalette';
 import { resumeRuns } from './lib/agent';
 import { loadState, saveState, flushState } from './lib/persist';
+import { AgenticWorkspace } from './components/Agentic';
 
 export default function App() {
   const [width, setWidth] = useState(() => Number(localStorage.getItem('ankr.sidebarWidth')) || 232);
@@ -91,7 +92,11 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (stateRef.current.palette && !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      // Super+A (or Alt+A, where the desktop keeps Super for itself) switches Desktop and Agentic Mode.
+      if (e.code === 'KeyA' && !e.ctrlKey && !e.shiftKey && (e.metaKey !== e.altKey)) {
+        e.preventDefault();
+        dispatch({ type: 'mode' });
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         dispatch({ type: 'palette' });
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && shortcut(stateRef.current, dispatch, e)) {
@@ -105,6 +110,12 @@ export default function App() {
   }, []);
 
   if (!loaded) return null;
+  if (state.mode === 'agentic') return (
+    <DispatchCtx.Provider value={dispatch}>
+      <AgenticWorkspace state={state} />
+      {state.palette && <CommandPalette state={state} />}
+    </DispatchCtx.Provider>
+  );
   return (
     <DispatchCtx.Provider value={dispatch}>
       <div style={{ '--sidebar-width': width + 'px' } as React.CSSProperties} className={`app${state.sidebar ? '' : ' no-side'}`}>

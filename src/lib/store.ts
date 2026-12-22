@@ -126,6 +126,10 @@ export interface Workspace {
   max: string | null;
   tabs?: boolean;
   recent?: string[];
+  /** Agentic Mode: the chat its conversation shows (otherwise the focused or newest one); '' = a new one, not yet started. */
+  agent?: string | null;
+  /** Agentic Mode: the pane in front on the stage, if any. */
+  front?: string | null;
 }
 
 export interface State {
@@ -138,6 +142,8 @@ export interface State {
   archive: Archived[];
   /** Scheduled jobs: the time of the newest run the user has seen, per job id (for unread badges). */
   schedSeen?: Record<string, number>;
+  /** Desktop Mode (panes you arrange) or Agentic Mode (the conversation has the screen). A view only. */
+  mode?: 'desktop' | 'agentic';
 }
 
 export type Action =
@@ -188,7 +194,13 @@ export type Action =
   /** Reopen a closed chat in the active workspace. */
   | { type: 'reopen'; id: string }
   | { type: 'forgetArchived'; id: string }
-  | { type: 'schedSeen'; job: string; at: number };
+  | { type: 'schedSeen'; job: string; at: number }
+  /** Switch between Desktop Mode and Agentic Mode (toggles without `mode`). */
+  | { type: 'mode'; mode?: 'desktop' | 'agentic' }
+  /** Agentic Mode: bring a pane in front on the stage, or send the one in front back (null). */
+  | { type: 'front'; id: string | null }
+  /** Agentic Mode: show this chat as the conversation (null: the next message starts a new one). */
+  | { type: 'agentChat'; id: string | null };
 
 const HUES = [62, 190, 290, 145, 15, 240, 330, 100];
 let hueIdx = 0;
@@ -281,7 +293,10 @@ export function reducer(s: State, a: Action): State {
       const panes = { ...s.panes };
       for (const p of a.panes) panes[p.id] = p;
       const next = { ...s, panes };
-      return a.place === false ? next : placeIds(next, a.panes.map((p) => p.id), a.target, a.dir, a.focus);
+      const placed = a.place === false ? next : placeIds(next, a.panes.map((p) => p.id), a.target, a.dir, a.focus);
+      // Opened on purpose (a past subagent, a report from the palette): in Agentic Mode it is shown.
+      const first = a.panes[0];
+      return a.focus ? mapWs(placed, first.ws, (w) => agenticFocus(placed, first, w)) : placed;
     }
     case 'place':
       // If the target already closed (an earlier subagent batch finished), go beside the fallback instead.
@@ -292,12 +307,14 @@ export function reducer(s: State, a: Action): State {
       return attachIds(s, a.ids, a.parent, a.top, a.focus);
     case 'openArtifacts': {
       const existing = Object.values(s.panes).find((p) => p.ws === a.ws && p.kind === 'artifacts');
+      // In Agentic Mode the files come in front on the stage.
+      const front = (id: string) => (w: Workspace) => (s.mode === 'agentic' ? { ...w, front: id } : w);
       if (existing) {
         const next = mapPane(s, existing.id, (p) => ({ ...p, file: a.file ?? p.file }));
-        return { ...mapWs(next, a.ws, (w) => selectPane(w, existing.id)), activeWs: a.ws };
+        return { ...mapWs(next, a.ws, (w) => front(existing.id)(selectPane(w, existing.id))), activeWs: a.ws };
       }
       const p = makePane({ ws: a.ws, kind: 'artifacts', title: 'Artifacts', model: 'workspace', file: a.file });
-      return placeIds({ ...s, panes: { ...s.panes, [p.id]: p } }, [p.id], a.target, undefined);
+      return mapWs(placeIds({ ...s, panes: { ...s.panes, [p.id]: p } }, [p.id], a.target, undefined), a.ws, front(p.id));
     }
     case 'tasks': {
       // The task list lives in its chat (a strip at the top), not in a pane of its own. A task
@@ -336,13 +353,14 @@ export function reducer(s: State, a: Action): State {
         const remaining = layout ? paneIds(layout) : [];
         const focus =
           w.focus && !gone.has(w.focus) ? w.focus : p.parentId && remaining.includes(p.parentId) ? p.parentId : w.recent?.find(id => remaining.includes(id)) ?? remaining[0] ?? null;
-        return { ...w, layout, focus, recent: w.recent?.filter(id => !gone.has(id)), max: w.max && gone.has(w.max) ? null : w.max };
+        return { ...w, layout, focus, recent: w.recent?.filter(id => !gone.has(id)), max: w.max && gone.has(w.max) ? null : w.max,
+          front: w.front && gone.has(w.front) ? null : w.front, agent: w.agent && gone.has(w.agent) ? null : w.agent };
       });
     }
     case 'focus': {
       const p = s.panes[a.id];
       if (!p) return s;
-      return { ...mapWs(s, p.ws, (w) => selectPane(w, a.id)), activeWs: p.ws };
+      return { ...mapWs(s, p.ws, (w) => agenticFocus(s, p, selectPane(w, a.id))), activeWs: p.ws };
     }
     case 'ratio':
       return mapWs(s, s.activeWs, (w) => ({ ...w, layout: w.layout && setRatio(w.layout, a.id, a.ratio) }));
@@ -437,13 +455,41 @@ export function reducer(s: State, a: Action): State {
       const pane: Pane = { ...item.pane, ws, createdAt: Date.now() };
       const next = { ...s, activeWs: ws, archive: s.archive.filter((x) => x !== item), panes: { ...s.panes, [pane.id]: pane } };
       const w = next.workspaces.find((x) => x.id === ws)!;
-      return placeIds(next, [pane.id], w.focus ?? undefined, undefined, true);
+      const placed = placeIds(next, [pane.id], w.focus ?? undefined, undefined, true);
+      return mapWs(placed, ws, (x) => agenticFocus(placed, pane, x));
     }
     case 'schedSeen':
       return { ...s, schedSeen: { ...(s.schedSeen ?? {}), [a.job]: Math.max(a.at, s.schedSeen?.[a.job] ?? 0) } };
     case 'forgetArchived':
       return { ...s, archive: s.archive.filter((x) => x.pane.id !== a.id) };
+    case 'mode': {
+      const mode = a.mode ?? (s.mode === 'agentic' ? 'desktop' : 'agentic');
+      // What was in front on the stage goes back to waiting as the mode goes; the desktop keeps its own layout.
+      return { ...s, mode, workspaces: mode === 'desktop' ? s.workspaces.map((w) => (w.front ? { ...w, front: null } : w)) : s.workspaces };
+    }
+    case 'front': {
+      if (a.id === null) return mapWs(s, s.activeWs, (w) => ({ ...w, front: null }));
+      const id = a.id;
+      const p = s.panes[id];
+      if (!p) return s;
+      return { ...mapWs(s, p.ws, (w) => ({ ...selectPane(w, id), front: id })), activeWs: p.ws };
+    }
+    case 'agentChat': {
+      if (a.id === null) return mapWs(s, s.activeWs, (w) => ({ ...w, agent: '', front: null }));
+      const p = s.panes[a.id];
+      if (!p || p.kind !== 'chat') return s;
+      const chat = p.parentId && s.panes[p.parentId] ? s.panes[p.parentId] : p;
+      return { ...mapWs(s, chat.ws, (w) => ({ ...selectPane(w, chat.id), agent: chat.id, front: w.front === chat.id ? null : w.front })), activeWs: chat.ws };
+    }
   }
+}
+
+/** In Agentic Mode, focusing a conversation makes it the one the workspace shows; focusing anything
+ *  else (a worker, files, a report) brings it in front on the stage. Desktop Mode: unchanged. */
+function agenticFocus(s: State, p: Pane, w: Workspace): Workspace {
+  if (s.mode !== 'agentic') return w;
+  if (p.kind === 'chat' && !p.parentId) return { ...w, agent: p.id, front: w.front === p.id ? null : w.front };
+  return { ...w, front: p.id };
 }
 
 const ARCHIVE_MAX = 200;

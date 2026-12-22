@@ -18,6 +18,8 @@ export function CommandPalette({ state }: { state: State }) {
 
   const cmds = useMemo<Cmd[]>(() => {
     const list: Cmd[] = [
+      { id: 'mode', keys: ['Alt', 'A'], group: 'View', label: state.mode === 'agentic' ? 'Switch to Desktop Mode' : 'Switch to Agentic Mode', icon: state.mode === 'agentic' ? <I.Monitor /> : <I.Ring />, run: () => d({ type: 'mode' }) },
+      ...(state.mode === 'agentic' ? [{ id: 'conv-new', group: 'Agents', label: 'New conversation', icon: <I.Plus />, run: () => d({ type: 'agentChat', id: null }) }] : []),
       { id: 'chat-r', keys: desktop ? ['Ctrl','T'] : ['Alt','N'], group: 'Panes', label: 'New chat', icon: <I.Plus />, run: () => newChat(d, ws.id, target) },
       { id: 'right', keys: ['Alt','\\'], group: 'Panes', label: 'New chat to the right', icon: <I.SplitRight />, run: () => newChat(d, ws.id, target, 'row') },
       { id: 'chat-d', keys: ['Alt','-'], group: 'Panes', label: 'New chat below', icon: <I.SplitDown />, run: () => newChat(d, ws.id, target, 'col') },

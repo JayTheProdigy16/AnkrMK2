@@ -14,6 +14,9 @@ export function TopBar({ state }: { state: State }) {
         <I.Search /> <span>Search or run a command</span> <kbd>Ctrl K</kbd>
       </button>
       <div className="top-actions">
+        <button className="agentic-switch" title="Agentic Mode: the conversation has the screen (Super+A or Alt+A)" onClick={() => d({ type: 'mode', mode: 'agentic' })}>
+          <I.Ring width={15} height={15} /> Agentic
+        </button>
         <button className="icon-btn" title={ws.tabs ? 'Use split layout (Alt+T)' : 'Use tabs (Alt+T)'} aria-pressed={!!ws.tabs}
           onClick={() => d({ type: 'toggleTabs' })}>{ws.tabs ? <I.Grid /> : <I.Tabs />}</button>
         <button className="btn primary new-chat" onClick={() => newChat(d, ws.id, ws.focus ?? undefined)}><I.Plus /> New chat</button>

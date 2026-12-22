@@ -10,19 +10,24 @@ import { TasksPane } from './TasksPane';
 import { MemoryPane } from './MemoryPane';
 import * as I from './Icons';
 
-/** Open (or focus) the Memory pane of the active workspace. */
-export function openMemory(d: Dispatch<Action>, state: State) {
+/** Open (or focus) the workspace's one pane of a kind. In Agentic Mode it comes in front on the stage. */
+function openSingle(d: Dispatch<Action>, state: State, kind: 'memory' | 'resources', title: string, model: string) {
   const ws = state.workspaces.find((w) => w.id === state.activeWs)!;
-  const existing = Object.values(state.panes).find((p) => p.ws === ws.id && p.kind === 'memory');
+  const existing = Object.values(state.panes).find((p) => p.ws === ws.id && p.kind === kind);
+  const pane = existing ?? makePane({ ws: ws.id, kind, title, model });
   if (existing) d({ type: 'focus', id: existing.id });
-  else d({ type: 'addPanes', panes: [makePane({ ws: ws.id, kind: 'memory', title: 'Memory', model: 'memory' })], target: ws.focus ?? undefined });
+  else d({ type: 'addPanes', panes: [pane], target: ws.focus ?? undefined });
+  if (state.mode === 'agentic') d({ type: 'front', id: pane.id });
 }
 
-export function openResources(d: Dispatch<Action>, state: State) {
-  const ws = state.workspaces.find((w) => w.id === state.activeWs)!;
-  const existing = Object.values(state.panes).find((p) => p.ws === ws.id && p.kind === 'resources');
-  if (existing) d({ type: 'focus', id: existing.id });
-  else d({ type: 'addPanes', panes: [makePane({ ws: ws.id, kind: 'resources', title: 'Resources', model: 'ankrd' })], target: ws.focus ?? undefined });
+/** Open (or focus) the Memory pane of the active workspace. */
+export const openMemory = (d: Dispatch<Action>, state: State) => openSingle(d, state, 'memory', 'Memory', 'memory');
+export const openResources = (d: Dispatch<Action>, state: State) => openSingle(d, state, 'resources', 'Resources', 'ankrd');
+
+/** The component that shows a pane, by its kind (shared by Desktop Mode's layout and Agentic Mode's stage). */
+export function PaneBody(props: { pane: Pane; parentTitle?: string; parentBusy: boolean; focused: boolean; maximized: boolean; wsName: string; wsNode?: string }) {
+  const k = props.pane.kind;
+  return k === 'report' ? <ReportPane {...props} /> : k === 'resources' ? <ResourcesPane {...props} /> : k === 'artifacts' ? <ArtifactsPane {...props} /> : k === 'tasks' ? <TasksPane {...props} /> : k === 'memory' ? <MemoryPane {...props} /> : <ChatPane {...props} />;
 }
 
 /** A new chat beside `target`: on the side `dir` when the user picked one, else wherever there is room. */
@@ -130,7 +135,7 @@ const PaneSlot = memo(function PaneSlot(props: {
         width: `calc(${w * 100}% - 6px)`, height: `calc(${h * 100}% - ${6 + offset}px)`,
       }}
     >
-      {pane.kind === 'report' ? <ReportPane {...props} /> : pane.kind === 'resources' ? <ResourcesPane {...props} /> : pane.kind === 'artifacts' ? <ArtifactsPane {...props} /> : pane.kind === 'tasks' ? <TasksPane {...props} /> : pane.kind === 'memory' ? <MemoryPane {...props} /> : <ChatPane {...props} />}
+      <PaneBody {...props} />
     </div>
   );
 });
