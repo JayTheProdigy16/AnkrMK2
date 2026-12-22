@@ -159,7 +159,19 @@ function gate(req: IncomingMessage): string | null {
   return null;
 }
 
-const nodeInfo = () => ({ name: cfg.name, hostname: hostname(), platform: platform(), version: VERSION, capabilities: ['resources', 'engines', 'chat', 'agents', 'tools', ...(desktop ? ['desktop'] : [])] });
+const nodeInfo = () => ({ name: cfg.name, hostname: hostname(), platform: platform(), version: VERSION, ui: uiBuild(), capabilities: ['resources', 'engines', 'chat', 'agents', 'tools', ...(desktop ? ['desktop'] : [])] });
+
+/** Which UI build this node serves (its entry script's hashed name), so an open window on an older
+ *  build reloads itself after the node is rebuilt and restarted. */
+let uiBuildCache: { mtime: number; id?: string } | undefined;
+function uiBuild(): string | undefined {
+  try {
+    const index = join(UI_DIR, 'index.html');
+    const mtime = statSync(index).mtimeMs;
+    if (uiBuildCache?.mtime !== mtime) uiBuildCache = { mtime, id: readFileSync(index, 'utf8').match(/assets\/(index-[\w-]+\.js)/)?.[1] };
+    return uiBuildCache.id;
+  } catch { return undefined; }
+}
 
 /** The display this node owns, when configured (real windows for Agentic Mode). */
 const desktop = Desktop.fromConfig(cfg.desktop);

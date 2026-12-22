@@ -45,6 +45,9 @@ let filesVersion = 0;
 const fileListeners = new Set<() => void>();
 const FILE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch', 'run_command', 'run_tests', 'start_process', 'read_process', 'stop_process', 'publish_report']);
 
+/** This page's own build (its entry script); undefined under the dev server, which serves sources. */
+const OWN_BUILD = typeof document === 'undefined' ? undefined : document.querySelector<HTMLScriptElement>('script[type=module][src*="/assets/index-"]')?.src.match(/(index-[\w-]+\.js)/)?.[1];
+
 const emit = () => { nodes = [...nodes]; listeners.forEach((l) => l()); };
 const patch = (id: string, p: Partial<NodeConn>) => {
   nodes = nodes.map((n) => (n.id === id ? { ...n, ...p } : n));
@@ -77,6 +80,8 @@ function connect(id: string, delay = 1000) {
       for (const [runId, f] of follows) if (f.node === id) runs[runId] = f.seen;
       if (Object.keys(runs).length) send({ t: 'resume', runs });
       readyHandlers.forEach((h) => h(id));
+      // The node that served this page now serves a newer build (it was rebuilt and restarted): reload onto it.
+      if (!n.url && m.node.ui && OWN_BUILD && m.node.ui !== OWN_BUILD) window.dispatchEvent(new CustomEvent('ankr:ui-update', { detail: m.node.ui }));
     } else if (m.t === 'snap') {
       const cur = nodes.find((x) => x.id === id);
       if (!cur) return;

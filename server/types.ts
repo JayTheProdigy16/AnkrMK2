@@ -305,7 +305,8 @@ export type ClientMsg =
   | { t: 'desktop'; id: string; op: 'windows' | 'shot' | 'screen' | 'front' | 'stage' | 'restore'; pid?: number; window?: number; max?: number; rect?: { x: number; y: number; w: number; h: number } };
 
 export type ServerMsg =
-  | { t: 'ready'; node: { name: string; hostname: string; platform: string; version: string; capabilities: string[] } }
+  /** `ui`: the UI build this node serves (see uiBuild in index.ts). */
+  | { t: 'ready'; node: { name: string; hostname: string; platform: string; version: string; ui?: string; capabilities: string[] } }
   | { t: 'snap'; snap: Snapshot }
   | { t: 'chat'; id: string; ev: ChatEvent }
   /** `seq` is the event's index in the run, for resume. */

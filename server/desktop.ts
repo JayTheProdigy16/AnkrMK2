@@ -205,7 +205,7 @@ export class Desktop {
     // On Wayland, input that cannot be bound to one window would go to whichever window has focus:
     // the driver refuses it, and so must we.
     const input = problems.find((p) => /wayland_backend|input|libei|uinput|remote_desktop|x11_input/i.test(p.name));
-    const h: Health = { text: r.error ? `The desktop driver is not available: ${r.error}` : r.text.trim(), ok: !r.error, inputOk: !r.error && !input, inputWhy: r.error ?? input?.detail };
+    const h: Health = { text: r.error ? `The desktop driver is not available: ${r.error}` : r.text.trim(), ok: !r.error, inputOk: !r.error && !input, inputWhy: r.error ?? (input && inputReason(input.detail)) };
     this.healthCache = { at: Date.now(), h };
     return h;
   }
@@ -214,6 +214,15 @@ export class Desktop {
 }
 
 interface Health { text: string; ok: boolean; inputOk: boolean; inputWhy?: string }
+
+/** Why input is off, in words that point at the real fix. On KDE Plasma (KWin) the driver binds
+ *  input to one window only through Cua's KWin helper (kwin-target-helper); without it the only
+ *  route is global input, which it refuses. That is the driver's gap, not a KDE setting. */
+export function inputReason(detail: string, desktop = process.env.XDG_CURRENT_DESKTOP ?? '') {
+  if (/KDE/i.test(desktop) && /target-activation adapter|kwin-target-helper|input gate/i.test(detail))
+    return 'Cua Driver cannot send input to a single window on KDE Plasma: that needs its KWin helper (kwin-target-helper), which is not installed with this driver build. It is not a KDE or compositor setting. Without the helper, input would go to whichever window has focus, so the driver refuses it.';
+  return detail;
+}
 
 // ───────── the agent's desktop tool ─────────
 
@@ -227,7 +236,7 @@ const CAP = 12_000;
 const capped = (s: string) => (s.length > CAP ? `${s.slice(0, CAP)}\n… [truncated ${s.length - CAP} chars; look with a query to narrow it]` : s);
 
 /** What the user must do for input to work, said once, so the agent reports it instead of working around it. */
-const INPUT_HELP = 'No input was sent. This is a limit of the desktop driver on this machine, not something to work around: do not start driver daemons, change its permissions or grants, or install helpers. Tell the user what is blocked (the reason above) and what you would have done; they can update or configure the driver.';
+const INPUT_HELP = 'No input was sent. This is a limit of the desktop driver on this machine, not something to work around: do not start driver daemons, change its permissions or grants, or install helpers. Tell the user accurately what is blocked, using the reason above as it is (do not call it a setting unless it says so), and what you would have done.';
 
 const parseWindow = (w: unknown) => {
   const m = String(w ?? '').match(/^(\d+):(\d+)$/);
@@ -241,7 +250,7 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
   const op = String(a.op ?? '');
   if (op === 'status') {
     const h = await d.health(0);
-    return capped(`${h.text}\n\nSummary: seeing windows ${h.ok ? 'works' : 'does not work'}; input (click, type, keys) ${h.inputOk ? 'works' : `is unavailable: ${h.inputWhy}`}.`);
+    return capped(`${h.text}\n\nSummary: seeing windows ${h.ok ? 'works' : 'does not work'}; input (click, type, keys) ${h.inputOk ? 'works' : `is unavailable: ${(h.inputWhy ?? '').replace(/\.$/, '')}`}.`);
   }
   if (op === 'windows') {
     const ws = await d.windows(0);

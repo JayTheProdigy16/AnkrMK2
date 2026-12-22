@@ -101,8 +101,17 @@ export default function App() {
     const away = () => flushState();
     window.addEventListener('pagehide', away);
     const hidden = () => document.visibilityState === 'hidden' && flushState();
+    // A newer UI build on the node: save everything, then load it (once per build).
+    const update = (e: Event) => {
+      const build = String((e as CustomEvent).detail ?? '');
+      // Once per build: if reloading didn't bring it (a cached page), don't try again in a loop.
+      try { if (sessionStorage.getItem('ankr.reloadedFor') === build) return; sessionStorage.setItem('ankr.reloadedFor', build); } catch { return; }
+      flushState();
+      setTimeout(() => location.reload(), 150);
+    };
+    window.addEventListener('ankr:ui-update', update);
     document.addEventListener('visibilitychange', hidden);
-    return () => { window.removeEventListener('pagehide', away); document.removeEventListener('visibilitychange', hidden); };
+    return () => { window.removeEventListener('pagehide', away); document.removeEventListener('visibilitychange', hidden); window.removeEventListener('ankr:ui-update', update); };
   }, []);
 
   useEffect(() => {
