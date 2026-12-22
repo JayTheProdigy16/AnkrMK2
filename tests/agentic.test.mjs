@@ -122,16 +122,36 @@ check('the stage: live workers first, finished ones from activity, written files
 
 check('compositions and the ring', () => {
   const quiet = makePane({ ws: 'w1', title: 'x' });
-  assert.equal(A.composition(undefined, undefined, []), 'quiet');
-  assert.equal(A.composition(quiet, undefined, []), 'quiet');
+  assert.equal(A.composition(undefined, undefined, 0), 'quiet');
+  assert.equal(A.composition(quiet, undefined, 0), 'quiet');
   const talking = { ...quiet, messages: [{ id: 'm', role: 'user', text: 'hi', ts: 1 }] };
-  assert.equal(A.composition(talking, undefined, []), 'talking');
-  assert.equal(A.composition(talking, quiet, []), 'working');
+  assert.equal(A.composition(talking, undefined, 0), 'talking');
+  assert.equal(A.composition(talking, undefined, 2), 'working');
+  assert.equal(A.composition(talking, quiet, 0), 'working');
   assert.equal(A.ringState(talking, false, false).ring, 'offline');
   assert.equal(A.ringState({ ...talking, status: 'streaming' }, true, false).ring, 'answering');
   assert.equal(A.ringState({ ...talking, status: 'thinking', note: 'read_file' }, true, false).ring, 'working');
   assert.equal(A.ringState({ ...talking, status: 'thinking', note: 'reasoning' }, true, false).ring, 'thinking');
   assert.equal(A.ringState({ ...talking, status: 'thinking' }, true, true).label, 'Waiting for you');
+});
+
+check('window labels: the app, or the title where one app has several', () => {
+  const w = (key, app, title) => ({ key, app, title });
+  const labels = A.windowLabels([w('1', 'org.kde.konsole', 'Desktop : bash — Konsole'), w('2', 'org.kde.konsole', 'myproject : bash — Konsole'), w('3', 'chromium-browser', 'Veda - Chromium')]);
+  assert.equal(labels.get('1'), 'Desktop : bash');
+  assert.equal(labels.get('2'), 'myproject : bash');
+  assert.equal(labels.get('3'), 'Chromium');
+});
+
+check('the stage shows this turn: what finished before the last message leaves it', () => {
+  let s = base();
+  const chat = makePane({ ws: 'w1', title: 'Lead', messages: [
+    { ...tool('write_file', 'old.md', 'done', { result: 'wrote old.md (1 bytes)' }), ts: 100 },
+    { id: 'u2', role: 'user', text: 'next', ts: 200 },
+    { ...tool('write_file', 'new.md', 'done', { result: 'wrote new.md (1 bytes)' }), ts: 300 },
+  ] });
+  s = reducer(s, { type: 'addPanes', panes: [chat], place: false });
+  assert.deepEqual(A.stageItems(s, s.panes[chat.id]).map((i) => i.path), ['new.md']);
 });
 
 console.log(`agentic: ${checks} checks passed`);

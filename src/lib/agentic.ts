@@ -9,6 +9,7 @@
  * modes changes nothing about the runs.
  */
 import { isBusy, type Message, type Pane, type State, type ToolCall, type Workspace } from './store';
+import type { DesktopWindow } from '../../server/types';
 
 export type Mode = 'desktop' | 'agentic';
 
@@ -184,14 +185,17 @@ export function stageItems(s: State, chat: Pane | undefined, max = 5): StageItem
   for (const p of Object.values(s.panes)) {
     if (p.parentId === chat.id && p.kind === 'report') items.push({ kind: 'pane', key: 'p:' + p.id, title: p.title, paneId: p.id, paneKind: p.kind, busy: isBusy(p.status), at: p.createdAt });
   }
-  // Live work first, then the newest.
+  // Live work first, then the newest. What finished before your last message is the last turn's:
+  // the stage shows the work of this one.
   const live = (i: StageItem) => (i.kind === 'worker' ? i.status === 'running' || i.status === 'queued' : i.kind === 'command' ? i.running : i.kind === 'pane' && i.busy);
-  return items.sort((a, b) => Number(live(b)) - Number(live(a)) || b.at - a.at).slice(0, max);
+  const turn = [...chat.messages].reverse().find((m) => m.role === 'user')?.ts ?? 0;
+  return items.filter((i) => live(i) || i.at >= turn).sort((a, b) => Number(live(b)) - Number(live(a)) || b.at - a.at).slice(0, max);
 }
 
-/** Which composition the workspace is in. */
-export function composition(chat: Pane | undefined, front: Pane | undefined, stage: StageItem[]): Composition {
-  if (front || stage.length) return 'working';
+/** Which composition the workspace is in: `front` is whatever is in front on the stage (a pane or a
+ *  real window), `work` how many pieces of work wait there. */
+export function composition(chat: Pane | undefined, front: unknown, work: number): Composition {
+  if (front || work) return 'working';
   if (chat && (chat.messages.length || isBusy(chat.status))) return 'talking';
   return 'quiet';
 }
@@ -250,4 +254,37 @@ export function threadItems(messages: Message[]): ThreadItem[] {
 export function greeting(now = new Date()) {
   const h = now.getHours();
   return h < 5 ? 'Working late?' : h < 12 ? 'Good morning.' : h < 18 ? 'Good afternoon.' : 'Good evening.';
+}
+
+// ───────── real windows (labels for the shelf) ─────────
+
+/** Shelf labels: the application's name, or the window's own title where one app has several. */
+export function windowLabels(ws: DesktopWindow[]): Map<string, string> {
+  const count = new Map<string, number>();
+  for (const w of ws) count.set(appName(w), (count.get(appName(w)) ?? 0) + 1);
+  return new Map(ws.map((w) => {
+    const app = appName(w);
+    if ((count.get(app) ?? 0) < 2 || !w.title) return [w.key, app];
+    // "notes.md — Kate", "Page - Chromium": the part before the app's own name says which it is.
+    const own = titleWithoutApp(w.title, app);
+    const short = own.length > 28 ? own.slice(0, 27) + '…' : own;
+    return [w.key, short || app];
+  }));
+}
+
+/** "Desktop : bash — Konsole" → "Desktop : bash": drop a trailing " — App" (or " - App"). */
+function titleWithoutApp(title: string, app: string) {
+  const first = app.split(' ')[0].toLowerCase();
+  for (const sep of [' — ', ' – ', ' - ']) {
+    const i = title.lastIndexOf(sep);
+    if (i > 0 && title.slice(i + sep.length).toLowerCase().includes(first)) return title.slice(0, i).trim();
+  }
+  return title.trim();
+}
+
+/** A short, human name for a window's application ("org.kde.konsole" → "Konsole"). */
+export function appName(w: Pick<DesktopWindow, 'app' | 'title'>) {
+  const tail = w.app.split(/[./]/).filter(Boolean).at(-1) ?? w.app;
+  const name = tail.replace(/-browser$/, '').replace(/[-_]+/g, ' ');
+  return name ? name.charAt(0).toUpperCase() + name.slice(1) : w.title || 'Window';
 }

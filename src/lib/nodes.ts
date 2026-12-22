@@ -15,6 +15,8 @@ export interface NodeConn {
   state: 'connecting' | 'online' | 'offline';
   error?: string;
   snap?: Snapshot;
+  /** What the node offers (from its ready message), e.g. 'desktop' when it owns a display. */
+  capabilities?: string[];
   /** Rolling history for sparklines: [cpu%, ...gpu util%] per second. */
   history: { cpu: number[]; gpu: Record<string, number[]> };
 }
@@ -69,7 +71,7 @@ function connect(id: string, delay = 1000) {
     const m: ServerMsg = JSON.parse(ev.data);
     if (m.t === 'ready') {
       delay = 1000;
-      patch(id, { state: 'online', error: undefined, name: nodes.find((x) => x.id === id)?.name || m.node.name });
+      patch(id, { state: 'online', error: undefined, name: nodes.find((x) => x.id === id)?.name || m.node.name, capabilities: m.node.capabilities });
       // Back after a disconnect: ask for whatever the node's runs did meanwhile.
       const runs: Record<string, number> = {};
       for (const [runId, f] of follows) if (f.node === id) runs[runId] = f.seen;
@@ -100,7 +102,7 @@ function connect(id: string, delay = 1000) {
       schedListeners.forEach((l) => l());
     } else if (m.t === 'schedRun' || m.t === 'schedDone') {
       schedHandlers.forEach((h) => h(id, m.t === 'schedRun' ? 'began' : 'ended', m.job, m.run));
-    } else if (m.t === 'files' || m.t === 'file' || m.t === 'steer' || m.t === 'answer' || m.t === 'memory' || m.t === 'runlog' || m.t === 'schedOp' || m.t === 'mem' || m.t === 'tasksFor') {
+    } else if (m.t === 'files' || m.t === 'file' || m.t === 'steer' || m.t === 'answer' || m.t === 'memory' || m.t === 'runlog' || m.t === 'schedOp' || m.t === 'mem' || m.t === 'tasksFor' || m.t === 'desktop') {
       pending.get(m.id)?.done(m);
     }
   };
@@ -361,4 +363,23 @@ export function onTaskList(h: (threadId: string, tasks: Task[]) => void) { taskH
 export function onNodeReady(h: (node: string) => void) { readyHandlers.add(h); return () => { readyHandlers.delete(h); }; }
 export function fetchTaskLists(node: string, chats: { threadId: string; workspace: string }[]): Promise<Record<string, Task[]>> {
   return request(node, { t: 'getTasks', id: `k${++reqSeq}`, chats }, (m) => (m.t === 'tasksFor' ? m.lists : {}), 20_000);
+}
+
+// ───────── the desktop (Agentic Mode's real windows) ─────────
+
+type DesktopMsg = Extract<ClientMsg, { t: 'desktop' }>;
+export type DesktopReply = Extract<ServerMsg, { t: 'desktop' }>;
+
+/** The node that owns this screen's desktop: the local one (same origin) when it offers it. */
+export function desktopNode(): string | undefined {
+  const online = nodes.filter((n) => n.state === 'online' && n.capabilities?.includes('desktop'));
+  return (online.find((n) => !n.url) ?? online[0])?.id;
+}
+
+/** Ask the desktop node; resolves with its reply (ok false and an error when it can't). */
+export function desktopRequest(op: DesktopMsg['op'], args: Omit<DesktopMsg, 't' | 'id' | 'op'> = {}, timeoutMs = 12_000): Promise<DesktopReply> {
+  const node = desktopNode();
+  if (!node) return Promise.resolve({ t: 'desktop', id: '', ok: false, error: 'no desktop' });
+  return request(node, { t: 'desktop', id: `d${++reqSeq}`, op, ...args }, (m) => m as DesktopReply, timeoutMs)
+    .catch((e: Error) => ({ t: 'desktop' as const, id: '', ok: false, error: e.message }));
 }

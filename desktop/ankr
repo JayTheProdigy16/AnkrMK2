@@ -3,4 +3,4 @@
 DIR="$(dirname "$(readlink -f "$0")")"
 ELECTRON="$DIR/.electron/bin/electron"
 [ -x "$ELECTRON" ] || ELECTRON="$(command -v electron)" || { echo "electron not found: run  nix-build '<nixpkgs>' -A electron -o $DIR/.electron" >&2; exit 1; }
-exec "$ELECTRON" --ozone-platform-hint=auto --enable-features=WaylandWindowDecorations "$DIR" "$@"
+exec "$ELECTRON" --ozone-platform-hint=auto --enable-features=WaylandWindowDecorations,GlobalShortcutsPortal "$DIR" "$@"

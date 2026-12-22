@@ -78,6 +78,11 @@ export interface NodeConfig {
   triggers?: { token?: string };
   /** External coding agents the orchestrator can hand work to: { claude: {...}, codex: {...} } (see workers.ts). */
   workers?: Record<string, import('./workers.ts').WorkerConfig>;
+  /** This node owns a desktop (its display): real windows in Agentic Mode, through Cua Driver (see desktop.ts). */
+  desktop?: import('./types.ts').DesktopConfig & {
+    /** Let UIs connected from other machines (with the token) see and move this desktop's windows. Default false. */
+    remote?: boolean;
+  };
 }
 
 const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);

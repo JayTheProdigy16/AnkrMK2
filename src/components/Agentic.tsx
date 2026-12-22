@@ -15,6 +15,8 @@ import { md } from '../lib/markdown';
 import { run, stop, steer, isMemoryCommand, openSubagent } from '../lib/agent';
 import { autoTitle, COMMANDS, QuestionCard, type Reply } from './ChatPane';
 import { PaneBody, openResources } from './PaneArea';
+import { appName, stageWindow, windowLabels, useBackdrop, useDesktopWindows, useWindowShot } from '../lib/desktop';
+import type { DesktopWindow } from '../../server/types';
 import * as I from './Icons';
 import '../agentic.css';
 
@@ -56,7 +58,28 @@ export function AgenticWorkspace({ state }: { state: State }) {
   const chat = agentChat(state, ws);
   const front = ws.front ? state.panes[ws.front] : undefined;
   const stage = useMemo(() => stageItems(state, chat), [state.panes, chat]);
-  const comp = composition(chat, front, stage);
+  // The real desktop's windows (when this node owns the screen): one may be in front on the stage,
+  // and the last few used wait there as live pictures.
+  const { windows } = useDesktopWindows(true);
+  const [frontWin, setFrontWin] = useState<string | null>(null);
+  const [recentWins, setRecentWins] = useState<string[]>([]);
+  const winByKey = useMemo(() => new Map(windows.map((w) => [w.key, w])), [windows]);
+  const shownWin = frontWin ? winByKey.get(frontWin) : undefined;
+  const stageWins = recentWins.map((k) => winByKey.get(k)).filter((w): w is DesktopWindow => !!w).slice(0, Math.max(0, 5 - stage.length));
+  const bringWindow = (w: DesktopWindow) => {
+    if (ws.front) d({ type: 'front', id: null });
+    setFrontWin(w.key);
+    setRecentWins((r) => [w.key, ...r.filter((k) => k !== w.key)].slice(0, 5));
+  };
+  const comp = composition(chat, front ?? shownWin, stage.length + stageWins.length);
+  // A pane brought in front takes the stage from a window.
+  useEffect(() => { if (front) setFrontWin(null); }, [front]);
+  // Coming back to Ankr (a click on the conversation) sends the window in front back to wait.
+  useEffect(() => {
+    const back = () => setFrontWin(null);
+    window.addEventListener('focus', back);
+    return () => window.removeEventListener('focus', back);
+  }, []);
   const connected = useConnected(chat?.node);
   const question = useMemo(() => {
     const ms = chat?.messages ?? [];
@@ -91,8 +114,8 @@ export function AgenticWorkspace({ state }: { state: State }) {
   useEffect(() => { if (!front) field.current?.focus({ preventScroll: true }); }, [front, comp]);
 
   return (
-    <div className={`agentic c-${comp}${front ? ' has-front' : ''}`}>
-      <div className="ag-backdrop" aria-hidden><i /><i /><i /></div>
+    <div className={`agentic c-${comp}${front || shownWin ? ' has-front' : ''}`}>
+      <Backdrop />
       <StatusCorner state={state} />
       <aside className="ag-conv" aria-label="Conversation">
         <div className="ag-who">
@@ -110,9 +133,10 @@ export function AgenticWorkspace({ state }: { state: State }) {
       </aside>
       <section className="ag-stage" aria-label="Stage">
         {front ? <Front pane={front} state={state} wsName={wsFolder(ws)} wsNode={wsNode} />
-          : stage.length ? <Previews items={stage} chat={chat!} /> : null}
+          : shownWin ? <WindowFront key={shownWin.key} w={shownWin} onBack={() => setFrontWin(null)} />
+          : stage.length || stageWins.length ? <Previews items={stage} wins={stageWins} chat={chat} onWindow={bringWindow} /> : null}
       </section>
-      <Shelf state={state} chat={chat} />
+      <Shelf state={state} chat={chat} windows={windows} frontWin={frontWin} onWindow={(w) => (frontWin === w.key ? setFrontWin(null) : bringWindow(w))} />
     </div>
   );
 }
@@ -304,12 +328,72 @@ function Field({ chat, wsId, wsName, question, inputRef, connected }: {
   );
 }
 
-function Previews({ items, chat }: { items: StageItem[]; chat: Pane }) {
-  const [lead, ...rest] = items;
+function Previews({ items, wins, chat, onWindow }: { items: StageItem[]; wins: DesktopWindow[]; chat?: Pane; onWindow: (w: DesktopWindow) => void }) {
+  const cards = [
+    ...(chat ? items.map((it) => (large: boolean) => <Preview key={it.key} item={it} chat={chat} large={large} />) : []),
+    ...wins.map((w) => (large: boolean) => <WindowPreview key={w.key} w={w} large={large} onOpen={() => onWindow(w)} />),
+  ];
+  const [lead, ...rest] = cards;
+  if (!lead) return null;
   return (
     <div className="ag-previews">
-      <Preview item={lead} chat={chat} large />
-      {rest.length > 0 && <div className="ag-preview-row">{rest.map((it) => <Preview key={it.key} item={it} chat={chat} />)}</div>}
+      {lead(true)}
+      {rest.length > 0 && <div className="ag-preview-row">{rest.map((c) => c(false))}</div>}
+    </div>
+  );
+}
+
+/** A real window, live: the window system's own picture of it, a second at a time. */
+function WindowPreview({ w, large, onOpen }: { w: DesktopWindow; large?: boolean; onOpen: () => void }) {
+  const url = useWindowShot(w, large ? 960 : 360, large ? 700 : 1500);
+  return (
+    <button className={'ag-preview ag-win' + (large ? ' large' : '')} onClick={onOpen} title={w.title}>
+      <div className="ag-preview-screen" style={{ aspectRatio: w.w && w.h ? `${w.w} / ${w.h}` : undefined }}>
+        {url ? <img src={url} alt="" draggable={false} /> : <div className="ag-preview-file"><I.Monitor width={28} height={28} /></div>}
+      </div>
+      <div className="ag-preview-cap"><span className="ag-app" style={{ '--ah': 210, width: 20, height: 20 } as React.CSSProperties}><I.Monitor width={12} height={12} /></span>
+        <span className="ag-preview-title">{appName(w)}<span className="ag-win-title"> · {w.title}</span></span></div>
+    </button>
+  );
+}
+
+/** A real window in front: it is moved onto the stage's frame and raised there. The frame shows
+ *  through only if it could not be (no compositor support, or the window would not move). */
+function WindowFront({ w, onBack }: { w: DesktopWindow; onBack: () => void }) {
+  const frame = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string>();
+  useLayoutEffect(() => {
+    const el = frame.current;
+    if (!el) return;
+    let t: ReturnType<typeof setTimeout>;
+    const place = () => { void stageWindow(w, el).then((r) => setError(r.ok ? undefined : r.error)); };
+    place();
+    const ro = new ResizeObserver(() => { clearTimeout(t); t = setTimeout(place, 250); });
+    ro.observe(el);
+    return () => { ro.disconnect(); clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [w.key]);
+  return (
+    <div className="ag-front">
+      <div className="ag-front-cap">
+        <I.Monitor /><span>{appName(w)} · {w.title}</span>
+        <button className="ag-ghost" title="Send it back to the shelf" onClick={onBack}><I.Minimize /> Back</button>
+      </div>
+      <div className="ag-front-body ag-window-slot" ref={frame}>
+        {error ? <div className="ag-window-note err">Couldn’t put {appName(w)} on the stage: {error}</div>
+          : <div className="ag-window-note">{appName(w)} is on the stage. Click here to come back to Ankr.</div>}
+      </div>
+    </div>
+  );
+}
+
+/** The screen as it was when Agentic Mode came, stepped back; the night sky without a desktop. */
+function Backdrop() {
+  const shot = useBackdrop();
+  return (
+    <div className={'ag-backdrop' + (shot ? ' has-shot' : '')} aria-hidden>
+      {shot && <img className="ag-backdrop-shot" src={shot} alt="" />}
+      <i /><i /><i />
     </div>
   );
 }
@@ -368,15 +452,17 @@ function Front({ pane, state, wsName, wsNode }: { pane: Pane; state: State; wsNa
   );
 }
 
-function Shelf({ state, chat }: { state: State; chat?: Pane }) {
+function Shelf({ state, chat, windows, frontWin, onWindow }: { state: State; chat?: Pane; windows: DesktopWindow[]; frontWin: string | null; onWindow: (w: DesktopWindow) => void }) {
   const d = useDispatch();
   const ws = state.workspaces.find((w) => w.id === state.activeWs)!;
   const panes = shelfPanes(state, ws);
   // Nothing to show but the conversation itself, before it has started.
-  if (!panes.length || (panes.length === 1 && panes[0].id === chat?.id && !chat.messages.length)) return null;
+  const labels = windowLabels(windows);
+  const onlyEmptyChat = panes.length === 1 && panes[0].id === chat?.id && !chat.messages.length;
+  if ((!panes.length || onlyEmptyChat) && !windows.length) return null;
   return (
     <nav className="ag-shelf" aria-label="Open">
-      {panes.map((p) => {
+      {!onlyEmptyChat && panes.map((p) => {
         const Icon = p.parentId && p.kind === 'chat' ? I.Branch : KIND_ICON[p.kind];
         const current = p.id === chat?.id || p.id === ws.front;
         const conversation = p.kind === 'chat' && !p.parentId;
@@ -387,6 +473,12 @@ function Shelf({ state, chat }: { state: State; chat?: Pane }) {
           </button>
         );
       })}
+      {windows.length > 0 && panes.length > 0 && !onlyEmptyChat && <span className="ag-shelf-sep" aria-hidden />}
+      {windows.map((w) => (
+        <button key={w.key} className={'ag-pill win' + (frontWin === w.key ? ' on' : '')} aria-pressed={frontWin === w.key} title={w.title} onClick={() => onWindow(w)}>
+          <I.Monitor /><span>{labels.get(w.key)}</span>
+        </button>
+      ))}
     </nav>
   );
 }

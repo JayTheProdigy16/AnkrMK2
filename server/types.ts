@@ -299,7 +299,10 @@ export type ClientMsg =
   | { t: 'mem'; id: string; op: 'browse' | 'view' | 'diff' | 'restore'; arg?: string }
   | { t: 'mem'; id: string; op: 'change'; change: MemoryChange }
   /** Scheduled jobs from the sidebar: pause, resume, run now, delete. Answered with { t: 'schedOp', id, ok, error? }. */
-  | { t: 'schedOp'; id: string; op: 'pause' | 'resume' | 'run' | 'delete'; jobId: string };
+  | { t: 'schedOp'; id: string; op: 'pause' | 'resume' | 'run' | 'delete'; jobId: string }
+  /** Agentic Mode and the node's own desktop (desktop.ts): its windows, their pictures, bringing one
+   *  forward or onto the stage (`rect` in desktop coordinates), and giving staged windows back. */
+  | { t: 'desktop'; id: string; op: 'windows' | 'shot' | 'screen' | 'front' | 'stage' | 'restore'; pid?: number; window?: number; max?: number; rect?: { x: number; y: number; w: number; h: number } };
 
 export type ServerMsg =
   | { t: 'ready'; node: { name: string; hostname: string; platform: string; version: string; capabilities: string[] } }
@@ -326,7 +329,30 @@ export type ServerMsg =
   | { t: 'schedDone'; job: Job; run: JobRun }
   | { t: 'schedOp'; id: string; ok: boolean; error?: string }
   | { t: 'mem'; id: string; data?: unknown; error?: string }
+  | { t: 'desktop'; id: string; ok: boolean; windows?: DesktopWindow[]; image?: string; error?: string }
   | { t: 'error'; message: string };
+
+/** A real window on the desktop the node owns (desktop.ts). */
+export interface DesktopConfig {
+  /** Path to cua-driver. Default: $ANKR_CUA_DRIVER, else `cua-driver` on PATH. */
+  driver?: string;
+  /** Use the driver's native Wayland backend (default true under Wayland). */
+  wayland?: boolean;
+  /** Windows of these apps are left off the shelf (Ankr's own window always is). */
+  hideApps?: string[];
+}
+
+export interface DesktopWindow {
+  /** "pid:window_id", stable while the window lives. */
+  key: string;
+  pid: number;
+  id: number;
+  title: string;
+  app: string;
+  x: number; y: number; w: number; h: number;
+  z: number | null;
+  onScreen: boolean;
+}
 
 export interface FileEntry { path: string; size: number; mtime: number }
 /** Text files come as `text`, images as a data URL; anything else only as metadata. */

@@ -103,6 +103,19 @@ Agentic Mode moves between three layouts:
 
 The conversation is the chat you choose on the shelf. Otherwise it is the focused chat, or the newest one. **New** starts a fresh one with your next message. Files, Memory and Resources opened in Agentic Mode come in front on the stage.
 
+### On the desktop itself (KDE Plasma, Wayland)
+
+In the desktop app (`desktop/ankr`), Agentic Mode is the computer's own mode. Desktop Mode is your Plasma desktop as you left it. Agentic Mode covers the screen over a blurred picture of it, and leaving gives Ankr's window back as it was.
+
+- **Super+A from any application** switches modes. The app registers it through the desktop portal's GlobalShortcuts, and Plasma asks once to confirm. `desktop/ankr --toggle` (or `--agentic`, `--desktop`) does the same from a script or another key binding. If Super+A is taken (Plasma binds Meta+A to *Walk through activities*), free it first: `busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel setForeignShortcutKeys 'asa(ai)' 4 plasmashell 'next activity' '' '' 0`.
+- **Your real windows** are on the shelf, through [Cua Driver](https://github.com/trycua/cua) on the node that owns the display. Click one and it is moved onto the stage and raised there. Clicking back into Ankr sends it back to wait, and leaving Agentic Mode gives every window its own size and place again. The windows used last wait on the stage as live pictures. Turn it on in `node.json`:
+
+  ```json
+  { "desktop": { "driver": "/path/to/cua-driver" } }
+  ```
+
+  Then run `cua-driver kwin-capture on` once, for exact window pictures and activation on KWin. The node uses the driver's native Wayland backend under Wayland. Only UIs on the same machine see the desktop, unless `desktop.remote` is `true`. You may also want `cua-driver telemetry disable`.
+
 ## Agents and tools
 
 Agents run **on the node**, not in the browser. When you send a message, the node starts an agent run. The run keeps going if the tab closes or the laptop sleeps, and the UI catches up when it reconnects. Each model turn goes through the scheduler and frees its engine slot before tools run.

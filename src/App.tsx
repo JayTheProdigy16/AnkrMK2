@@ -13,6 +13,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { resumeRuns } from './lib/agent';
 import { loadState, saveState, flushState } from './lib/persist';
 import { AgenticWorkspace } from './components/Agentic';
+import { enterAgentic, leaveAgentic, shell } from './lib/desktop';
 
 export default function App() {
   const [width, setWidth] = useState(() => Number(localStorage.getItem('ankr.sidebarWidth')) || 232);
@@ -45,6 +46,21 @@ export default function App() {
   }, []);
 
   useEffect(() => { if (loaded === 'saved') saveState(state); }, [state, loaded]);
+
+  // The desktop shell (desktop/main.cjs): Super+A from anywhere asks for a mode; whichever mode the
+  // UI is in, the shell covers the screen for Agentic Mode and gives it back as it was for Desktop.
+  useEffect(() => shell()?.onMode((m) => dispatch({ type: 'mode', mode: m === 'toggle' ? undefined : m })), []);
+  const shownMode = useRef<'agentic' | 'desktop'>(undefined);
+  useEffect(() => {
+    if (!loaded) return;
+    const mode = state.mode ?? 'desktop';
+    if (shownMode.current === mode) return;
+    const first = shownMode.current === undefined;
+    shownMode.current = mode;
+    if (mode === 'agentic') void enterAgentic();
+    else if (first) shell()?.setMode('desktop');
+    else void leaveAgentic();
+  }, [state.mode, loaded]);
 
   // Task lists: every change on the node reaches the chat it belongs to, whichever run made it (a
   // background subagent often finishes after the run that started it); after (re)connecting, catch up.

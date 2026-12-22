@@ -1,7 +1,7 @@
 // Ankr desktop: a native window onto the local node. ankrd serves the built UI (dist/) and the API
 // from one origin; this starts ankrd if it isn't running (detached, so agent runs outlive the
 // window) and remembers the window's size and fullscreen state.
-const { app, BrowserWindow, Menu, shell } = require('electron');
+const { app, BrowserWindow, Menu, shell, ipcMain, globalShortcut } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -60,11 +60,52 @@ async function ensureNode() {
 const STATE = path.join(app.getPath('userData'), 'window.json');
 const loadWin = () => { try { return JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch { return {}; } };
 function saveWin(win) {
+  if (mode === 'agentic') return; // covering the screen is not the window's own size
   const s = { bounds: win.isFullScreen() || win.isMaximized() ? (loadWin().bounds ?? win.getNormalBounds()) : win.getBounds(), maximized: win.isMaximized(), fullscreen: win.isFullScreen() };
   try { fs.mkdirSync(path.dirname(STATE), { recursive: true }); fs.writeFileSync(STATE, JSON.stringify(s)); } catch { /* not fatal */ }
 }
 
 let win = null;
+
+// ───────── Desktop Mode and Agentic Mode ─────────
+// Desktop Mode is the desktop (Plasma) with Ankr's window as it is. Agentic Mode covers the screen;
+// leaving it gives the window back as it was: its size, maximized or not, shown or not.
+let mode = 'desktop';
+let before = null;
+/** What a launch asks for: `ankr --toggle` (Super+A), `--agentic`, `--desktop`. */
+const asked = (argv) => (argv.includes('--toggle') ? 'toggle' : argv.includes('--agentic') ? 'agentic' : argv.includes('--desktop') ? 'desktop' : null);
+
+function applyMode(next) {
+  if (!win || next === mode) return;
+  if (next === 'agentic') {
+    before = { shown: win.isVisible() && !win.isMinimized(), fullscreen: win.isFullScreen(), maximized: win.isMaximized(), bounds: win.isFullScreen() || win.isMaximized() ? win.getNormalBounds() : win.getBounds() };
+    mode = 'agentic';
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.setFullScreen(true);
+    win.focus();
+  } else {
+    mode = 'desktop';
+    const b = before;
+    before = null;
+    if (!b) return;
+    const settle = () => {
+      if (b.maximized) win.maximize();
+      else if (b.bounds) win.setBounds(b.bounds);
+      if (!b.shown) win.minimize();
+    };
+    if (win.isFullScreen() && !b.fullscreen) { win.once('leave-full-screen', settle); win.setFullScreen(false); }
+    else settle();
+  }
+}
+ipcMain.on('ankr:setMode', (e, next) => { if (win && e.sender === win.webContents) applyMode(next === 'agentic' ? 'agentic' : 'desktop'); });
+
+/** Ask the UI for a mode. Super+A while Agentic Mode is behind another window brings it back first. */
+function requestMode(want) {
+  if (!win) return;
+  if (want === 'toggle' && mode === 'agentic' && !win.isFocused()) { win.show(); win.focus(); return; }
+  win.webContents.send('ankr:mode', want);
+}
 
 function createWindow() {
   const st = loadWin();
@@ -76,7 +117,7 @@ function createWindow() {
     backgroundColor: '#0a0b0e',
     autoHideMenuBar: true,
     show: false,
-    webPreferences: { contextIsolation: true, sandbox: true, spellcheck: true },
+    webPreferences: { contextIsolation: true, sandbox: true, spellcheck: true, preload: path.join(__dirname, 'preload.cjs'), backgroundThrottling: false },
   });
   if (st.maximized) win.maximize();
   if (st.fullscreen) win.setFullScreen(true);
@@ -124,8 +165,10 @@ function createWindow() {
   });
 }
 
-app.on('second-instance', () => {
-  if (!win) return createWindow();
+app.on('second-instance', (_e, argv) => {
+  const want = asked(argv);
+  if (!win) { createWindow(); if (want) win.webContents.once('did-finish-load', () => requestMode(want)); return; }
+  if (want) return requestMode(want);
   if (win.isMinimized()) win.restore();
   win.focus();
 });
@@ -135,7 +178,15 @@ app.whenReady().then(async () => {
   const up = await ensureNode();
   if (!up) console.error(`[ankr] ankrd did not come up on ${ORIGIN}; see ${path.join(HOME, 'ankrd.log')}`);
   createWindow();
+  // Super+A from anywhere. On Wayland this goes through the desktop portal's GlobalShortcuts (the
+  // launcher enables it); Plasma asks once to confirm the binding. `ankr --toggle` does the same.
+  try {
+    if (!globalShortcut.register(process.env.ANKR_MODE_KEY || 'Super+A', () => requestMode('toggle'))) console.error('[ankr] Super+A is taken; bind `ankr --toggle` to a key instead');
+  } catch (e) { console.error(`[ankr] global shortcut: ${e.message}`); }
+  const want = asked(process.argv);
+  if (want) win.webContents.once('did-finish-load', () => requestMode(want === 'toggle' ? 'agentic' : want));
 });
 
 // Closing the window quits the app; ankrd keeps running (and with it, any agent work).
 app.on('window-all-closed', () => app.quit());
+app.on('will-quit', () => globalShortcut.unregisterAll());

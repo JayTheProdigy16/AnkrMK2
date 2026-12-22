@@ -30,6 +30,7 @@ import { listWorkspace, readWorkspaceFile } from './workspace.ts';
 import { notify } from './notify.ts';
 import { nodeSearch } from './websearch.ts';
 import { randomBytes } from 'node:crypto';
+import { Desktop } from './desktop.ts';
 import type { ChatEvent, ChatRequest, ClientMsg, HostInfo, Policy, ServerMsg, Snapshot } from './types.ts';
 
 const VERSION = '0.1.0';
@@ -158,7 +159,35 @@ function gate(req: IncomingMessage): string | null {
   return null;
 }
 
-const nodeInfo = () => ({ name: cfg.name, hostname: hostname(), platform: platform(), version: VERSION, capabilities: ['resources', 'engines', 'chat', 'agents', 'tools'] });
+const nodeInfo = () => ({ name: cfg.name, hostname: hostname(), platform: platform(), version: VERSION, capabilities: ['resources', 'engines', 'chat', 'agents', 'tools', ...(desktop ? ['desktop'] : [])] });
+
+/** The display this node owns, when configured (real windows for Agentic Mode). */
+const desktop = Desktop.fromConfig(cfg.desktop);
+
+/** Desktop requests from a UI: list, picture, bring forward, put on the stage, give back. Only
+ *  UIs on this machine may use it unless desktop.remote is set: these are the user's own windows. */
+async function desktopOp(m: Extract<ClientMsg, { t: 'desktop' }>, local: boolean): Promise<Extract<ServerMsg, { t: 'desktop' }>> {
+  const base = { t: 'desktop' as const, id: m.id };
+  if (!desktop) return { ...base, ok: false, error: 'this node has no desktop configured (add "desktop": {} to node.json)' };
+  if (!local && !cfg.desktop?.remote) return { ...base, ok: false, error: 'the desktop is only shown to UIs on this machine (desktop.remote in node.json)' };
+  const pid = Number(m.pid), id = Number(m.window);
+  switch (m.op) {
+    case 'windows': {
+      const windows = await desktop.windows();
+      return { ...base, ok: !desktop.lastError, windows, ...(desktop.lastError ? { error: desktop.lastError } : {}) };
+    }
+    case 'shot': { const image = await desktop.shot(pid, id, Number(m.max) || 480); return { ...base, ok: !!image, image }; }
+    case 'screen': { const image = await desktop.screen(Number(m.max) || 1280); return { ...base, ok: !!image, image }; }
+    case 'front': { const error = await desktop.front(pid, id); return { ...base, ok: !error, error }; }
+    case 'stage': {
+      if (!m.rect) return { ...base, ok: false, error: 'stage needs rect' };
+      const error = await desktop.stage(pid, id, m.rect);
+      return { ...base, ok: !error, error };
+    }
+    case 'restore': { const errors = await desktop.restore(); return { ...base, ok: !errors.length, ...(errors.length ? { error: errors.join('; ') } : {}) }; }
+  }
+  return { ...base, ok: false, error: 'unknown desktop op' };
+}
 
 function applyPolicy(patch: Partial<Policy>) {
   for (const [k, v] of Object.entries(patch ?? {})) {
@@ -366,14 +395,15 @@ server.on('upgrade', (req, socket, head) => {
     socket.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n${err}`);
     return;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => session(ws));
+  const from = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+  wss.handleUpgrade(req, socket, head, (ws) => session(ws, isLoopback(from)));
 });
 
 /** Every authenticated UI connection gets every run's events (UIs ignore runs they don't show). */
 agents.onEvent((runId, seq, ev) => { for (const send of sessions) send({ t: 'run', runId, seq, ev }); });
 
 /** One UI connection: authenticate with the first message, then stream snapshots, chats and runs. */
-function session(ws: WebSocket) {
+function session(ws: WebSocket, local = false) {
   const send = (m: ServerMsg) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(m));
   const chats = new Map<string, AbortController>();
   let authed = false;
@@ -460,6 +490,8 @@ function session(ws: WebSocket) {
     } else if (m.t === 'policy') {
       applyPolicy(m.patch);
       send({ t: 'snap', snap: snapshot() });
+    } else if (m.t === 'desktop') {
+      desktopOp(m, local).then(send, (e) => send({ t: 'desktop', id: m.id, ok: false, error: (e as Error).message }));
     }
   });
   ws.on('close', () => {
@@ -491,7 +523,7 @@ server.listen(cfg.port, cfg.host, () => {
   if (!isLoopback(cfg.host)) console.log('[ankrd] reachable from the network: clients must send the token from the config file');
 });
 
-const shutdown = () => { host.stop(); engines.stop(); server.close(); process.exit(0); };
+const shutdown = () => { host.stop(); engines.stop(); desktop?.close(); server.close(); process.exit(0); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
