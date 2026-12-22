@@ -62,5 +62,34 @@ await missing.windows(0);
 assert.match(missing.lastError, /could not start|exited/); checks++;
 missing.close();
 
+// The agents' desktop tool: status first, input refused up front when the driver can't target a window.
+const desk = await import('../server/desktop.ts');
+const { refusal } = await import('../server/tools.ts');
+delete process.env.FAKE_CUA_CRASH;
+const before = calls().length;
+desk.setNodeDesktop(new Desktop({}, driver));
+const status = await desk.desktopTool({ op: 'status' });
+assert.match(status, /input \(click, type, keys\) is unavailable: no verified target-activation adapter/); checks++;
+const list = await desk.desktopTool({ op: 'windows' });
+assert.match(list, /^102:13  chromium-browser — "Browser".*\(front\)/m); checks++;
+assert.match(await desk.desktopTool({ op: 'look', window: '100:11' }), /\[e1\] button "Save"/); checks++;
+const refused = await desk.desktopTool({ op: 'act', window: '100:11', action: 'click', element_token: 'e1' });
+assert.match(refused, /^error: no verified target-activation adapter[\s\S]*No input was sent/); checks++;
+assert.ok(!calls().slice(before).some((c) => c.name === 'click'), 'nothing is sent when input is unavailable'); checks++;
+assert.match(await desk.desktopTool({ op: 'act', window: 'chromium', action: 'click' }), /pid:window_id/); checks++;
+// Input that works: sent, and said to be unverified. A refusal from the driver says nothing was sent.
+process.env.FAKE_CUA_INPUT = 'ok';
+desk.setNodeDesktop(new Desktop({}, driver));
+assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'hotkey', keys: ['ctrl', 't'] }), /^Sent hotkey[\s\S]*Not yet verified/); checks++;
+assert.deepEqual(calls().filter((c) => c.name === 'hotkey').at(-1).a, { pid: 100, window_id: 11, keys: ['ctrl', 't'] }); checks++;
+process.env.FAKE_CUA_REFUSE = '1';
+desk.setNodeDesktop(new Desktop({}, driver));
+assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'type', text: 'hi' }), /no focus-free input backend[\s\S]*No input was sent/); checks++;
+assert.equal(desk.isDesktopAct('{"op":"act"}') && !desk.isDesktopAct('{"op":"look"}'), true); checks++;
+// The driver itself is the user's: agents can't run it from a command.
+assert.match(refusal('~/src/cua/cua-driver serve --grant existing-profile'), /desktop tool/); checks++;
+assert.match(refusal('CUA_DRIVER_RS_ENABLE_WAYLAND=1 nohup nix-shell -p at-spi2-core --run "cua-driver call list_windows"'), /desktop tool/); checks++;
+assert.equal(refusal('grep -r cua-driver-notes docs/'), null); checks++;
+
 console.log(`windows: ${checks} checks passed`);
 process.exit(0);

@@ -30,7 +30,7 @@ import { listWorkspace, readWorkspaceFile } from './workspace.ts';
 import { notify } from './notify.ts';
 import { nodeSearch } from './websearch.ts';
 import { randomBytes } from 'node:crypto';
-import { Desktop } from './desktop.ts';
+import { Desktop, setNodeDesktop } from './desktop.ts';
 import type { ChatEvent, ChatRequest, ClientMsg, HostInfo, Policy, ServerMsg, Snapshot } from './types.ts';
 
 const VERSION = '0.1.0';
@@ -163,6 +163,7 @@ const nodeInfo = () => ({ name: cfg.name, hostname: hostname(), platform: platfo
 
 /** The display this node owns, when configured (real windows for Agentic Mode). */
 const desktop = Desktop.fromConfig(cfg.desktop);
+setNodeDesktop(desktop); // the agents' desktop tool shares this session
 
 /** Desktop requests from a UI: list, picture, bring forward, put on the stage, give back. Only
  *  UIs on this machine may use it unless desktop.remote is set: these are the user's own windows. */

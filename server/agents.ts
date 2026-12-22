@@ -40,10 +40,11 @@ import { TokenMeter, compact, dropReasoning, exportMarks, importMarks, isOverflo
 import {
   ARCHIVE_PROMPT, ARCHIVE_SYSTEM, DREAM_DEFAULT, MEMORY_EDIT_TOOL, MEMORY_READ_TOOL, MEMORY_SEARCH_TOOL, Memory, redactSecrets,
   type HistoryEntry, type MemoryConfig, words } from './memory.ts';
-import { ASK_TOOL, BASE_TOOLS, BRIEF_MAX, CONCURRENT, SUB_DEFAULT_STEPS, SUB_MAX_STEPS, ORCHESTRATOR_TOOLS, REVIEW_TOOLS, execTool, offloadResult, writeText, sandboxed, readOnlyCommand } from './tools.ts';
+import { ASK_TOOL, DESKTOP_TOOL, BASE_TOOLS, BRIEF_MAX, CONCURRENT, SUB_DEFAULT_STEPS, SUB_MAX_STEPS, ORCHESTRATOR_TOOLS, REVIEW_TOOLS, execTool, offloadResult, writeText, sandboxed, readOnlyCommand } from './tools.ts';
 import { prepareArgs, suggestTool, type ToolDef } from './toolargs.ts';
 
 import { sshCommand, sshFanoutTool, sshHosts, sshTool } from './ssh.ts';
+import { desktopTool, hasNodeDesktop, isDesktopAct } from './desktop.ts';
 import { Workers, WORKER_IDS, workerLabel, type WorkerConfig, type WorkerId } from './workers.ts';
 import { Checkpoints } from './checkpoints.ts';
 import { GUARD_TIMEOUT_S, isTestPath, testUnits, type TestUnit } from './regression.ts';
@@ -1415,6 +1416,9 @@ Report findings directly, citing the source and any remaining uncertainty. If as
         : 'Commands run as the user without a sandbox. Be careful.';
     const hosts = sshHosts();
     const names = Object.keys(hosts);
+    const desk = hasNodeDesktop()
+      ? `\n\n## This machine's desktop\nThe desktop tool sees and uses the user's real windows here. Check op status first and believe it: when input is unavailable, say so plainly and stop. Never drive the desktop another way (no cua-driver commands, daemons, grants, permission overrides or helper installs); those are the user's to change. One act per reply, then look again.`
+      : '';
     const ssh = names.length
       ? `\n\n## Other machines (SSH)\nSSH tools are the exception for these real hosts only: ${names.map((n) => `${n}${hosts[n].note ? ` (${hosts[n].note})` : ''}`).join(', ')}. Inspect first, prefer reversible changes and record them. Never use these hosts to reach another address.`
       : '';
@@ -1437,7 +1441,7 @@ ${this.sandboxOff
     : '- Stay within the workspace.'}
 - Use web_search and fetch_url only for public web content. ${this.commandNetwork
     ? "Commands can access the internet. Contact the user's private machines by command only at their explicit request."
-    : 'No network via commands. Local, private and LAN addresses are off limits.'}${ssh}
+    : 'No network via commands. Local, private and LAN addresses are off limits.'}${ssh}${desk}
 
 ## Access rules
 - Offline tasks override all access above. Use local resources only. Commands stay in the workspace. No network or external workers.
@@ -2104,7 +2108,8 @@ ${await this.memory.read()}`;
     // ssh_command only when hosts are configured (read live, so node.json edits apply without a restart).
     const ssh = sshTool();
     const fan = sshFanoutTool();
-    const extra = [...engineeringTools, ...(ssh ? [ssh] : []), ...(fan ? [fan] : []), RUN_SKILL_TOOL, WORKSPACE_HISTORY_TOOL];
+    // desktop only when this node owns a display (node.json desktop block).
+    const extra = [...engineeringTools, ...(ssh ? [ssh] : []), ...(fan ? [fan] : []), ...(hasNodeDesktop() ? [DESKTOP_TOOL] : []), RUN_SKILL_TOOL, WORKSPACE_HISTORY_TOOL];
     // Subagents read memory; only the orchestrator (and Dream) change it.
     if (kind === 'orchestrator') {
       const all = [...ORCHESTRATOR_TOOLS, MANAGE_SUBAGENTS_TOOL, SCHEDULE_TOOL, ANKR_INFO_TOOL, RESTART_ANKR_TOOL, MEMORY_READ_TOOL, MEMORY_SEARCH_TOOL, MEMORY_EDIT_TOOL, CHATS_SEARCH_TOOL, CHAT_READ_TOOL, ...extra];
@@ -2699,6 +2704,10 @@ ${await this.memory.read()}`;
    */
   private async runTools(run: Run, calls: { id: string; name: string; args: string }[], kind: Kind): Promise<string[]> {
     const results: string[] = new Array(calls.length);
+    // One desktop action per reply: the screen changes under later ones, so their targets are stale.
+    const stale = new Set<number>();
+    let acted = false;
+    calls.forEach((c, k) => { if (c.name === 'desktop' && isDesktopAct(c.args)) { if (acted) stale.add(k); acted = true; } });
     let i = 0;
     while (i < calls.length) {
       if (run.steer.length) { for (; i < calls.length; i++) results[i] = SKIPPED; break; }
@@ -2710,7 +2719,7 @@ ${await this.memory.read()}`;
         feet.push(f);
         j++;
       }
-      const group = await Promise.all(calls.slice(i, j).map((c) => this.tool(run, c, kind)));
+      const group = await Promise.all(calls.slice(i, j).map((c, k) => stale.has(i + k) ? Promise.resolve(DESKTOP_STALE) : this.tool(run, c, kind)));
       group.forEach((r, k) => (results[i + k] = r));
       i = j;
     }
@@ -3191,6 +3200,8 @@ ${await this.memory.read()}`;
           live.end();
         }
       }
+      case 'desktop':
+        return await desktopTool(a);
       case 'ssh_command':
       case 'run_command': {
         // Stream the output to the pane while the command runs (the live view of a tool row).
@@ -4445,6 +4456,7 @@ export function repairHistory(h: Turn[]) {
 }
 
 const SKIPPED = 'Skipped: the user sent a message before this call ran. Read it, then decide whether to make this call again.';
+const DESKTOP_STALE = 'Not executed: only the first desktop action in a reply runs, because the screen may have changed under the others. Look at the window again, then act.';
 
 /**
  * Last resort when compaction can't shrink a conversation the engine refuses as too long: cut the

@@ -17,7 +17,7 @@ export type Mode = 'desktop' | 'agentic';
 export type Composition = 'quiet' | 'talking' | 'working';
 
 /** The part of Ankr that does a step (shown as the step's "application"). */
-export type StepApp = 'Files' | 'Editor' | 'Terminal' | 'Web' | 'Code' | 'Git' | 'Workers' | 'Tasks' | 'Reports' | 'Memory' | 'SSH' | 'Tests' | 'Skills' | 'Chats' | 'Schedule' | 'Ankr';
+export type StepApp = 'Desktop' | 'Files' | 'Editor' | 'Terminal' | 'Web' | 'Code' | 'Git' | 'Workers' | 'Tasks' | 'Reports' | 'Memory' | 'SSH' | 'Tests' | 'Skills' | 'Chats' | 'Schedule' | 'Ankr';
 
 export interface Step { app: StepApp; action: string; target: string }
 
@@ -76,6 +76,16 @@ const STEPS: Record<string, (arg: string) => Step> = {
   workspace_history: () => ({ app: 'Chats', action: 'Look back', target: '' }),
   schedule: (a) => ({ app: 'Schedule', action: 'Schedule', target: clip(a, 64) }),
   ankr_info: () => ({ app: 'Ankr', action: 'About this node', target: '' }),
+  desktop: (a) => {
+    const [op, action, ...rest] = a.split(' ');
+    const what = rest.join(' ');
+    if (op === 'status') return { app: 'Desktop', action: 'Check what works', target: '' };
+    if (op === 'windows') return { app: 'Desktop', action: 'List windows', target: '' };
+    if (op === 'look') return { app: 'Desktop', action: 'Look at a window', target: action ? quoted([action, what].filter(Boolean).join(' ')) : '' };
+    if (op === 'capture') return { app: 'Desktop', action: 'Picture a window', target: '' };
+    const verb = { click: 'Click', type: 'Type', key: 'Press', hotkey: 'Press', scroll: 'Scroll' }[action ?? ''] ?? 'Act';
+    return { app: 'Desktop', action: verb, target: action === 'type' ? quoted(what) : clip(what, 64) };
+  },
   restart_ankr: () => ({ app: 'Ankr', action: 'Restart', target: '' }),
 };
 

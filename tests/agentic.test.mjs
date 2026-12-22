@@ -19,6 +19,9 @@ check('steps read as App · Action target', () => {
   assert.deepEqual(A.describeStep({ name: 'ssh_command', arg: 'gpubox: nvidia-smi' }), { app: 'SSH', action: 'gpubox', target: 'nvidia-smi' });
   assert.equal(A.describeStep({ name: 'run_command', arg: 'npm test' }).app, 'Terminal');
   assert.equal(A.describeStep({ name: 'list_files', arg: '.' }).target, 'the workspace');
+  assert.deepEqual(A.describeStep({ name: 'desktop', arg: 'act type hello world' }), { app: 'Desktop', action: 'Type', target: '“hello world”' });
+  assert.deepEqual(A.describeStep({ name: 'desktop', arg: 'act hotkey ctrl+t' }), { app: 'Desktop', action: 'Press', target: 'ctrl+t' });
+  assert.equal(A.describeStep({ name: 'desktop', arg: 'status' }).action, 'Check what works');
   assert.deepEqual(A.describeStep({ name: 'spawn_subagent', arg: 'Write the word counter' }), { app: 'Workers', action: 'Write the word counter', target: '' });
   // Unknown tools still read as words, and a long argument stays one short line.
   const odd = A.describeStep({ name: 'frobnicate_things', arg: 'x'.repeat(500) + '\nsecond line' });

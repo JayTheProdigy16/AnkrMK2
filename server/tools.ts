@@ -98,6 +98,19 @@ export const ORCHESTRATOR_TOOLS = [
   fn('publish_report', 'Show a finished Markdown report beside chat and save it under reports/.', { title: str(), markdown: str('Full report') }, ['title', 'markdown']),
 ];
 
+/** This machine's desktop, through the node's Cua Driver session (offered only when node.json has a desktop block). */
+export const DESKTOP_TOOL = fn('desktop', "See and use this machine's real application windows. Start with op status (what works: seeing, reading controls, sending input), then windows. look lists a window's controls with element tokens; act sends one click/type/key/hotkey/scroll, then look again to verify. If status or act says input is unavailable, stop and tell the user; never work around it.", {
+  op: { type: 'string', enum: ['status', 'windows', 'look', 'capture', 'act'] },
+  window: str('"pid:window_id" from op windows'),
+  query: str('look: only controls matching this text'),
+  action: { type: 'string', enum: ['click', 'type', 'key', 'hotkey', 'scroll'], description: 'act only' },
+  element_token: str('act: a control from the latest look (preferred over x/y)'),
+  x: int('act: window screenshot x'), y: int('act: window screenshot y'),
+  text: str('act type: the text'), key: str('act key: e.g. Return, Escape, Tab'),
+  keys: { type: 'array', items: { type: 'string' }, description: 'act hotkey: e.g. ["ctrl","t"]' },
+  direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] }, amount: int('act scroll: notches'),
+}, ['op']);
+
 /** Tools a QC reviewer gets: inspect and run, nothing that publishes or delegates. */
 export const REVIEW_TOOLS = BASE_TOOLS.filter((t) => ['list_files', 'read_file', 'run_command', 'fetch_url'].includes(t.function.name));
 
@@ -519,6 +532,7 @@ export function readOnlyCommand(command: string): boolean {
   });
 }
 const DISK = /\/dev\/(sd|nvme|hd|vd|xvd|mmcblk)/;
+const DRIVES_DESKTOP = "runs the desktop driver directly. Use the desktop tool instead (op status says what works); the driver's daemons, permissions, grants and overrides are the user's to change, so if something is blocked, tell them the exact command to run themselves";
 const STOPS_ANKR = "would stop Ankr itself, which runs this agent; changes to ~/ankr/node.json (engines, policy, SSH hosts) apply on their own, and anything else needs the user to restart Ankr";
 
 /**
@@ -547,6 +561,8 @@ export function refusal(command: string): string | null {
     if (head === 'kill' && (/\$\(\s*pgrep[^)]*\b(ankrd|dist-node)\b/.test(rest) || new RegExp(`(^|\\s)-?\\w*\\s*(${process.pid}|${process.ppid})(\\s|$)`).test(` ${rest}`))) return STOPS_ANKR;
     if (head === 'systemctl' && /(^|\s)(stop|restart|kill)\s+ankr/.test(rest)) return STOPS_ANKR;
     if (/\bankr\/(memory|threads)\b/.test(seg)) return "touches Ankr's own memory or chat files (use the memory tools)";
+    // The desktop driver holds the user's screen and input; its daemons, grants and overrides are theirs.
+    if (/(^|[\s/'"=])cua-driver(\s|$|['"])/.test(seg)) return DRIVES_DESKTOP;
   }
   return null;
 }

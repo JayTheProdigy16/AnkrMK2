@@ -23,7 +23,7 @@ import '../agentic.css';
 type IconC = (p: React.SVGProps<SVGSVGElement>) => React.ReactElement;
 /** Each part of Ankr that does steps, with its mark and colour. */
 const APPS: Record<StepApp, { icon: IconC; hue: number }> = {
-  Files: { icon: I.Folder, hue: 40 }, Editor: { icon: I.Doc, hue: 215 }, Terminal: { icon: I.Terminal, hue: 150 },
+  Desktop: { icon: I.Monitor, hue: 210 }, Files: { icon: I.Folder, hue: 40 }, Editor: { icon: I.Doc, hue: 215 }, Terminal: { icon: I.Terminal, hue: 150 },
   Web: { icon: I.Globe, hue: 195 }, Code: { icon: I.Search, hue: 260 }, Git: { icon: I.Branch, hue: 15 },
   Workers: { icon: I.Branch, hue: 290 }, Tasks: { icon: I.Check, hue: 120 }, Reports: { icon: I.Doc, hue: 330 },
   Memory: { icon: I.Memory, hue: 275 }, SSH: { icon: I.Cpu, hue: 175 }, Tests: { icon: I.Check, hue: 95 },

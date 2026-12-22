@@ -193,5 +193,100 @@ export class Desktop {
     return errors;
   }
 
+  /** Call any driver tool on this desktop's session. */
+  call(name: string, args: Record<string, unknown>, timeoutMs?: number) { return this.mcp.call(name, args, timeoutMs); }
+
+  private healthCache?: { at: number; h: Health };
+  /** What works on this desktop, from the driver's own health_report (cached for a minute). */
+  async health(maxAgeMs = 60_000): Promise<Health> {
+    if (this.healthCache && Date.now() - this.healthCache.at < maxAgeMs) return this.healthCache.h;
+    const r = await this.mcp.call('health_report', {}, 20_000);
+    const problems = [...r.text.matchAll(/❌\s*([\w-]+):\s*(.+)/g)].map((m) => ({ name: m[1], detail: m[2].trim() }));
+    // On Wayland, input that cannot be bound to one window would go to whichever window has focus:
+    // the driver refuses it, and so must we.
+    const input = problems.find((p) => /wayland_backend|input|libei|uinput|remote_desktop|x11_input/i.test(p.name));
+    const h: Health = { text: r.error ? `The desktop driver is not available: ${r.error}` : r.text.trim(), ok: !r.error, inputOk: !r.error && !input, inputWhy: r.error ?? input?.detail };
+    this.healthCache = { at: Date.now(), h };
+    return h;
+  }
+
   close() { this.mcp.close(); }
+}
+
+interface Health { text: string; ok: boolean; inputOk: boolean; inputWhy?: string }
+
+// ───────── the agent's desktop tool ─────────
+
+/** The desktop this node owns, shared by the UI's stage and the agents' desktop tool. */
+let nodeDesktop: Desktop | undefined;
+export const setNodeDesktop = (d: Desktop | undefined) => { nodeDesktop = d; };
+export const hasNodeDesktop = () => !!nodeDesktop;
+
+/** Results are capped like other tool output: a window's tree can be enormous. */
+const CAP = 12_000;
+const capped = (s: string) => (s.length > CAP ? `${s.slice(0, CAP)}\n… [truncated ${s.length - CAP} chars; look with a query to narrow it]` : s);
+
+/** What the user must do for input to work, said once, so the agent reports it instead of working around it. */
+const INPUT_HELP = 'No input was sent. This is a limit of the desktop driver on this machine, not something to work around: do not start driver daemons, change its permissions or grants, or install helpers. Tell the user what is blocked (the reason above) and what you would have done; they can update or configure the driver.';
+
+const parseWindow = (w: unknown) => {
+  const m = String(w ?? '').match(/^(\d+):(\d+)$/);
+  return m ? { pid: Number(m[1]), window_id: Number(m[2]) } : undefined;
+};
+
+/** The `desktop` tool: status, windows, look, act, capture. One act per reply is enforced by the caller. */
+export async function desktopTool(a: Record<string, any>): Promise<string> {
+  const d = nodeDesktop;
+  if (!d) return 'error: this node has no desktop configured (node.json "desktop" block).';
+  const op = String(a.op ?? '');
+  if (op === 'status') {
+    const h = await d.health(0);
+    return capped(`${h.text}\n\nSummary: seeing windows ${h.ok ? 'works' : 'does not work'}; input (click, type, keys) ${h.inputOk ? 'works' : `is unavailable: ${h.inputWhy}`}.`);
+  }
+  if (op === 'windows') {
+    const ws = await d.windows(0);
+    if (!ws.length) return d.lastError ? `error: ${d.lastError}` : 'No windows.';
+    return ws.map((w, i) => `${w.key}  ${w.app} — "${w.title}"  ${w.w}x${w.h} at ${w.x},${w.y}${i === 0 ? '  (front)' : ''}${w.onScreen ? '' : '  (hidden)'}`).join('\n')
+      + '\n\nUse the first column as `window` for look and act.';
+  }
+  const target = parseWindow(a.window);
+  if (!target) return 'error: `window` must be "pid:window_id" from desktop op "windows".';
+  if (op === 'look') {
+    const r = await d.call('get_window_state', { ...target, include_screenshot: false, include_accessibility_tree: true, max_elements: 300, ...(a.query ? { query: String(a.query) } : {}) }, 20_000);
+    if (r.error) return `error: ${r.error}`;
+    const degraded = /"degraded":\s*true|degraded_reason/.test(r.text) || r.structured?.degraded;
+    return capped(r.text + (degraded ? '\n\nNote: the accessibility tree is degraded (only window metadata). Applications must expose accessibility (Chromium: --force-renderer-accessibility); otherwise only coordinates are known.' : ''));
+  }
+  if (op === 'capture') {
+    const r = await d.call('get_window_state', { ...target, include_screenshot: true, include_accessibility_tree: false, max_image_dimension: 1280 }, 15_000);
+    return r.error ? `error: ${r.error}` : r.images.length ? `Captured the window (${r.images[0].mime}). This engine is given text only, so the picture itself is not shown to you; use look for the window's controls.` : 'error: no picture came back.';
+  }
+  if (op === 'act') {
+    const h = await d.health();
+    if (!h.inputOk) return `error: ${h.inputWhy ?? 'input is unavailable'}\n${INPUT_HELP}`;
+    const where = a.element_token ? { element_token: String(a.element_token) } : a.x != null && a.y != null ? { x: Number(a.x), y: Number(a.y) } : {};
+    const action = String(a.action ?? '');
+    const call: [string, Record<string, unknown>] | undefined =
+      action === 'click' ? ['click', { ...target, ...where }]
+      : action === 'type' ? ['type_text', { ...target, ...where, text: String(a.text ?? '') }]
+      : action === 'key' ? ['press_key', { ...target, key: String(a.key ?? '') }]
+      : action === 'hotkey' ? ['hotkey', { ...target, keys: Array.isArray(a.keys) ? a.keys.map(String) : String(a.keys ?? '').split('+') }]
+      : action === 'scroll' ? ['scroll', { ...target, ...where, direction: String(a.direction ?? 'down'), ...(a.amount ? { amount: Number(a.amount) } : {}) }]
+      : undefined;
+    if (!call) return 'error: action must be click, type, key, hotkey or scroll.';
+    if (call[0] === 'click' && !Object.keys(where).length) return 'error: click needs element_token (from look) or x and y.';
+    const r = await d.call(call[0], call[1], 20_000);
+    // The driver says when nothing was sent ("effect": "refused"); anything else may have landed.
+    if (r.error || /"effect":\s*"refused"/.test(r.text)) {
+      const why = r.text.match(/"detail":\s*"([^"]+)"/)?.[1] ?? r.error ?? 'refused';
+      return `error: ${why}\n${/refused|unavailable/i.test(r.text + (r.error ?? '')) ? INPUT_HELP : 'The action may or may not have happened: look before trying again.'}`;
+    }
+    return capped(`Sent ${action}. ${r.text}\nNot yet verified: look at the window again before the next action.`);
+  }
+  return 'error: op must be status, windows, look, capture or act.';
+}
+
+/** True for a desktop call that sends input (only one of those runs per model reply). */
+export function isDesktopAct(args: string) {
+  try { return JSON.parse(args || '{}').op === 'act'; } catch { return false; }
 }
