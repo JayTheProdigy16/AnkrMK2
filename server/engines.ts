@@ -11,6 +11,7 @@
 import { pidForPort, withDescendants, engineListeners } from './procs.ts';
 import type { EngineConfig, EngineKind, EngineStatus, Priority, ChatRequest, Turn } from './types.ts';
 import { TagSplitter, rejectsTools, toPromptMessages } from './prompttools.ts';
+import { hasImages, wireImages, withoutImages } from './images.ts';
 import type { HostMonitor } from './host.ts';
 import { Throughput } from './throughput.ts';
 import { CounterRates, Prom, RateHistory, StateStream, basaltPromCounters, basaltTelemetry, ninferTelemetry } from './enginetelemetry.ts';
@@ -624,8 +625,33 @@ class Engine {
     }
   }
 
+  private visionFor?: { model: string | undefined; at: number; yes: boolean };
+  /** reasoning_effort values the model lists (/v1/models reasoning.supported_efforts); asked with vision(). */
+  private efforts: string[] = [];
+  /** Whether this engine's model takes pictures: configured, or asked of the server (cached per model). */
+  async vision(): Promise<boolean> {
+    if (this.cfg.vision !== undefined) return this.cfg.vision;
+    const v = this.visionFor;
+    if (v && v.model === this.status.model && Date.now() - v.at < 600_000) return v.yes;
+    const u = this.cfg.url, k = this.key;
+    const [m, h, p] = await Promise.all([get(`${u}/v1/models`, k), get(`${u}/health`, k), get(`${u}/props`, k)]);
+    const data: any[] = Array.isArray(m?.json?.data) ? m.json.data : [];
+    const d = data.find((x) => x?.id === this.status.model) ?? data[0];
+    const inputs: unknown = d?.architecture?.input_modalities ?? d?.input_modalities;
+    this.efforts = Array.isArray(d?.reasoning?.supported_efforts) ? d.reasoning.supported_efforts.map(String) : [];
+    const yes = (Array.isArray(inputs) && inputs.includes('image'))
+      || (Array.isArray(d?.capabilities) && d.capabilities.includes('vision'))
+      || h?.json?.images === true || p?.json?.modalities?.vision === true;
+    this.visionFor = { model: this.status.model, at: Date.now(), yes };
+    return yes;
+  }
+
   private async *stream(req: ChatRequest, signal: AbortSignal): AsyncGenerator<ChatDelta> {
     const label = this.status.label;
+    const pictures = req.messages.some((m) => m.role === 'tool' && (hasImages(m.content) || m.content.includes('⟦tree⟧')));
+    const sees = pictures && !this.promptTools && await this.vision();
+    if (req.effort && !this.visionFor) await this.vision();
+    const effort = req.effort && req.thinking !== 'off' && this.efforts.includes(req.effort) ? req.effort : undefined;
     const withTools = !!req.tools?.length;
     const prompted = withTools && this.promptTools;
     const firstS = this.cfg.firstChunkTimeoutS ?? FIRST_CHUNK_TIMEOUT_S;
@@ -670,10 +696,12 @@ class Engine {
         signal: AbortSignal.any([signal, stall.signal]),
         headers: { 'Content-Type': 'application/json', ...(this.key ? { Authorization: `Bearer ${this.key}` } : {}) },
         body: JSON.stringify({
-          model: this.status.model, messages: prompted ? toPromptMessages(req.messages, req.tools!) : wireMessages(req.messages, this.status.kind), stream: true,
+          model: this.status.model, messages: prompted ? toPromptMessages(pictures ? req.messages.map((m) => m.role === 'tool' ? { ...m, content: withoutImages(m.content, '[screenshot not shown]') } : m) : req.messages, req.tools!)
+            : pictures ? wireImages(wireMessages(req.messages, this.status.kind) as any[], sees) : wireMessages(req.messages, this.status.kind), stream: true,
           max_tokens: req.maxTokens ?? 4096, temperature: req.temperature ?? 0.7,
           ...(withTools && !prompted ? { tools: req.tools, tool_choice: 'auto' } : {}),
           ...(req.thinking === 'off' ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+          ...(effort ? { reasoning_effort: effort } : {}),
           // A cap on this turn's reasoning tokens. Only NInfer honours the field; other servers may
           // reject an unknown one, so they never get it.
           ...(req.thinking !== 'off' && req.thinkingBudget && this.status.kind === 'ninfer' ? { thinking_budget: req.thinkingBudget } : {}),
@@ -938,4 +966,4 @@ export class EngineRegistry {
   }
 }
 
-export type { Engine };
+export { Engine };

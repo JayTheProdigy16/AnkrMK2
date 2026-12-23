@@ -83,7 +83,9 @@ const STEPS: Record<string, (arg: string) => Step> = {
     if (op === 'windows') return { app: 'Desktop', action: 'List windows', target: '' };
     if (op === 'look') return { app: 'Desktop', action: 'Look at a window', target: action ? quoted([action, what].filter(Boolean).join(' ')) : '' };
     if (op === 'capture') return { app: 'Desktop', action: 'Picture a window', target: '' };
-    const verb = { click: 'Click', type: 'Type', key: 'Press', hotkey: 'Press', scroll: 'Scroll' }[action ?? ''] ?? 'Act';
+    if (op === 'screen') return { app: 'Desktop', action: 'Look at the screen', target: '' };
+    if (op === 'open') return { app: 'Desktop', action: 'Open', target: clip([action, what].filter(Boolean).join(' '), 64) };
+    const verb = { click: 'Click', type: 'Type', key: 'Press', hotkey: 'Press', scroll: 'Scroll', drag: 'Drag' }[action ?? ''] ?? 'Act';
     return { app: 'Desktop', action: verb, target: action === 'type' ? quoted(what) : clip(what, 64) };
   },
   restart_ankr: () => ({ app: 'Ankr', action: 'Restart', target: '' }),

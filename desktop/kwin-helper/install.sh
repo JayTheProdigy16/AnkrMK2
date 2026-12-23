@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install (or rebuild) Cua's KWin target helper for this user, so Cua Driver can send input to one
 # exact window on KDE Plasma. Run again after a KWin upgrade. Nothing outside the user profile
-# and kwinrc changes; /etc/nixos is untouched.
+# (the helper, and glib for gdbus if it is missing) and kwinrc changes; /etc/nixos is untouched.
 #   install.sh              build against <nixpkgs>' KWin, put it in ~/.nix-profile, load it
 #   install.sh --uninstall  unload it, take it out of the profile
 set -eu
@@ -29,6 +29,8 @@ if [ "$running" != "$wanted" ]; then
   exit 1
 fi
 out=$(nix-build "$here/default.nix" --no-out-link)
+# Cua Driver finds the helper with gdbus (glib); without it the helper looks missing and input is refused.
+command -v gdbus >/dev/null || nix profile add "$(nix-build "<nixpkgs>" -A glib.bin --no-out-link)"
 remove_old
 nix profile add "$out"
 effects unloadEffect s "$name" >/dev/null 2>&1 || true

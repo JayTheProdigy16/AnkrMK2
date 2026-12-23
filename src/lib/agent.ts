@@ -67,7 +67,7 @@ function argSummary(name: string, raw: string) {
     const a = JSON.parse(raw || '{}');
     const v = a.query ?? a.url ?? a.command ?? a.path ?? a.title ?? '';
     if (name === 'ssh_command') return `${a.host ?? '?'}: ${a.command ?? ''}`;
-    if (name === 'desktop') return [a.op, a.action, a.text ?? a.key ?? (Array.isArray(a.keys) ? a.keys.join('+') : a.direction) ?? a.query].filter(Boolean).join(' ');
+    if (name === 'desktop') return a.op === 'open' ? [a.op, a.url ?? a.app].filter(Boolean).join(' ') : [a.op, a.action, a.text ?? a.key ?? (Array.isArray(a.keys) ? a.keys.join('+') : a.direction) ?? a.query].filter(Boolean).join(' ');
     return name === 'write_file' ? `${a.path ?? ''} (${String(a.content ?? '').length} chars)` : String(v);
   } catch {
     return raw.slice(0, 120);

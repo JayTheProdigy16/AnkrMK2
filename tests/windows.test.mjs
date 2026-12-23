@@ -81,8 +81,38 @@ assert.match(await desk.desktopTool({ op: 'act', window: 'chromium', action: 'cl
 // Input that works: sent, and said to be unverified. A refusal from the driver says nothing was sent.
 process.env.FAKE_CUA_INPUT = 'ok';
 desk.setNodeDesktop(new Desktop({}, driver));
-assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'hotkey', keys: ['ctrl', 't'] }), /^Sent hotkey[\s\S]*Not yet verified/); checks++;
+assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'hotkey', keys: ['ctrl', 't'] }), /^Sent hotkey[\s\S]*The window now[\s\S]*⟦image:\w+⟧[\s\S]*\[e1\] button "Save"/, 'every act shows the window afterwards'); checks++;
 assert.deepEqual(calls().filter((c) => c.name === 'hotkey').at(-1).a, { pid: 100, window_id: 11, keys: ['ctrl', 't'] }); checks++;
+// Pixels are read off the latest screenshot of that window: the click carries its capture.
+await desk.desktopTool({ op: 'look', window: '100:11' });
+await desk.desktopTool({ op: 'act', window: '100:11', action: 'click', x: 30, y: 40 });
+const px = calls().filter((c) => c.name === 'click').at(-1).a;
+assert.deepEqual({ ...px, capture_id: /^capture_\d+$/.test(px.capture_id) }, { pid: 100, window_id: 11, x: 30, y: 40, capture_id: true }); checks++;
+// Chords and typing with Return.
+await desk.desktopTool({ op: 'act', window: '100:11', action: 'key', key: 'ctrl+L' });
+assert.deepEqual(calls().filter((c) => c.name === 'press_key').at(-1).a, { pid: 100, window_id: 11, key: 'l', modifiers: ['ctrl'] }); checks++;
+await desk.desktopTool({ op: 'act', window: '100:11', action: 'type', text: 'kde.org', enter: true });
+assert.deepEqual(calls().slice(-4).filter((c) => c.name === 'type_text' || c.name === 'press_key').map((c) => c.name + ':' + (c.a.text ?? c.a.key)), ['type_text:kde.org', 'press_key:return']); checks++;
+// Typing into a control: focus it, select its text to replace it, then real keystrokes (no token).
+await desk.desktopTool({ op: 'act', window: '100:11', action: 'type', element_token: 's00000001:7', text: '/tmp/a.txt', replace: true });
+assert.deepEqual(calls().filter((c) => ['click', 'hotkey', 'type_text'].includes(c.name)).slice(-3).map((c) => [c.name, c.a.element_token ?? c.a.keys?.join('+') ?? c.a.text]), [['click', 's00000001:7'], ['hotkey', 'ctrl+a'], ['type_text', '/tmp/a.txt']]); checks++;
+// A window that is gone: nothing sent, and the windows there are now.
+const gone = await desk.desktopTool({ op: 'act', window: '100:99', action: 'key', key: 'Return' });
+assert.match(gone, /^error: window 100:99 is not open any more[\s\S]*102:13/); checks++;
+// Opening an app reports the window it made.
+assert.match(await desk.desktopTool({ op: 'open', app: 'kcalc' }), /New window: 103:14 org\.kde\.kcalc/); checks++;
+assert.match(await desk.desktopTool({ op: 'screen' }), /⟦image:\w+⟧/); checks++;
+// Background delivery unavailable: the same input again, in the foreground.
+process.env.FAKE_CUA_REFUSE = 'background';
+desk.setNodeDesktop(new Desktop({}, driver));
+assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'type', text: 'hi' }), /^Sent type \(in the foreground/); checks++;
+assert.deepEqual(calls().filter((c) => c.name === 'type_text').slice(-2).map((c) => c.a.delivery_mode ?? 'background'), ['background', 'foreground']); checks++;
+// An element click KWin cannot do: told to click the pixel, not that input is broken.
+delete process.env.FAKE_CUA_REFUSE; process.env.FAKE_CUA_NOPTR = '1';
+desk.setNodeDesktop(new Desktop({}, driver));
+const noptr = await desk.desktopTool({ op: 'act', window: '100:11', action: 'click', element_token: 's00000001:1' });
+assert.match(noptr, /click its pixel with x and y/); assert.doesNotMatch(noptr, /No input was sent\. This is a limit/); checks++;
+delete process.env.FAKE_CUA_NOPTR;
 process.env.FAKE_CUA_REFUSE = '1';
 desk.setNodeDesktop(new Desktop({}, driver));
 assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'type', text: 'hi' }), /no focus-free input backend[\s\S]*No input was sent/); checks++;
@@ -91,14 +121,19 @@ assert.match(desk.inputReason('this compositor has no verified target-activation
 assert.equal(desk.inputReason('no verified target-activation adapter', 'GNOME'), 'no verified target-activation adapter'); checks++;
 // On KDE with Cua's KWin helper loaded (protocol 2), input is available despite health_report's generic check.
 delete process.env.FAKE_CUA_INPUT; delete process.env.FAKE_CUA_REFUSE;
-process.env.XDG_CURRENT_DESKTOP = 'KDE'; process.env.ANKR_FAKE_KWIN_HELPER = '2';
+process.env.XDG_CURRENT_DESKTOP = 'KDE'; process.env.ANKR_FAKE_KWIN_HELPER = '2'; process.env.ANKR_FAKE_GDBUS = '1';
 desk.setNodeDesktop(new Desktop({}, driver));
 assert.match(await desk.desktopTool({ op: 'status' }), /kwin_target_helper: loaded \(protocol 2\)[\s\S]*input \(click, type, keys\) works/); checks++;
 assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'key', key: 'Return' }), /^Sent key/); checks++;
+// The driver finds the helper with gdbus: without gdbus, input is off and the reason says so.
+process.env.ANKR_FAKE_GDBUS = '0';
+desk.setNodeDesktop(new Desktop({}, driver));
+assert.match(await desk.desktopTool({ op: 'status' }), /gdbus[\s\S]*install\.sh/); checks++;
+process.env.ANKR_FAKE_GDBUS = '1';
 process.env.ANKR_FAKE_KWIN_HELPER = '0';
 desk.setNodeDesktop(new Desktop({}, driver));
 assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'key', key: 'Return' }), /KWin helper \(kwin-target-helper\)/); checks++;
-process.env.XDG_CURRENT_DESKTOP = 'TEST'; delete process.env.ANKR_FAKE_KWIN_HELPER;
+process.env.XDG_CURRENT_DESKTOP = 'TEST'; delete process.env.ANKR_FAKE_KWIN_HELPER; delete process.env.ANKR_FAKE_GDBUS;
 // The driver itself is the user's: agents can't run it from a command.
 assert.match(refusal('~/src/cua/cua-driver serve --grant existing-profile'), /desktop tool/); checks++;
 assert.match(refusal('CUA_DRIVER_RS_ENABLE_WAYLAND=1 nohup nix-shell -p at-spi2-core --run "cua-driver call list_windows"'), /desktop tool/); checks++;

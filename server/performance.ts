@@ -8,6 +8,8 @@ export interface PerformancePolicy {
   offline?: boolean;
   unattended?: boolean;
   adaptiveReasoning?: boolean;
+  /** reasoning_effort for steps right after a desktop tool call (default low), where the engine takes it. */
+  desktopEffort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
   adaptiveScheduling?: boolean;
   deferredTools?: boolean;
   loopGuard?: boolean;

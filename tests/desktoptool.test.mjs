@@ -84,6 +84,10 @@ const results = Object.fromEntries(r.reqs[1].messages.filter((m) => m.role === '
 assert.match(results.a, /^Sent hotkey/); checks++;
 assert.match(results.b, /^Not executed: only the first desktop action/); checks++;
 assert.match(results.c, /button "Save"/, 'looking is not an action: it still runs'); checks++;
+assert.match(results.c, /\[screenshot not shown: this engine takes text only\]/, 'a text-only engine gets a line, not a picture'); checks++;
+assert.doesNotMatch(JSON.stringify(r.reqs[1].messages), /⟦image:|image_url/); checks++;
+const shown = r.events.filter((e) => e.type === 'tool' && e.state === 'done').map((e) => e.result).join('\n');
+assert.ok(shown.includes('[screenshot]') && !shown.includes('⟦image:'), 'the UI is shown no markers'); checks++;
 assert.equal(calls().filter((c) => c.name === 'hotkey').length, 1); checks++;
 assert.equal(calls().filter((c) => c.name === 'type_text').length, 0); checks++;
 

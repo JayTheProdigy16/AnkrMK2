@@ -23,6 +23,9 @@ export interface EngineConfig {
    * parser. Native switches to prompt by itself if the server rejects `tools`.
    */
   toolMode?: 'native' | 'prompt';
+  /** Whether the model takes pictures (window screenshots in tool results). Default: asked of the
+   *  server (/v1/models input_modalities, /health images, llama.cpp /props modalities). */
+  vision?: boolean;
   /**
    * Seconds to wait for the first streamed data (queueing inside the engine plus prefill) before
    * the request counts as stalled. Default 900; 0 disables. Raise it for very slow prefill.
@@ -257,6 +260,9 @@ export interface ChatRequest {
   thinking?: 'off';
   /** Cap on reasoning tokens for this turn (sent as thinking_budget, to NInfer engines only). */
   thinkingBudget?: number;
+  /** How hard the model should think, for engines that take OpenAI's reasoning_effort (those that
+   *  list supported efforts in /v1/models). Other engines never get the field. */
+  effort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
   /** Engines serving the same model (as detected) are interchangeable for this request: after a short
    *  wait it may move to an idle one outside its pool, and busy-pool work may spread to one at once.
    *  Never across different models. */
