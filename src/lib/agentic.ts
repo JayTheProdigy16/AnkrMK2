@@ -122,8 +122,38 @@ const lastAt = (p: Pane) => p.messages.at(-1)?.ts ?? p.createdAt;
 export type StageItem =
   | { kind: 'worker'; key: string; title: string; paneId?: string; status: 'running' | 'done' | 'failed' | 'queued'; doing: string; tail: string; at: number; steps: { text: string; state: ToolCall['state'] }[] }
   | { kind: 'file'; key: string; title: string; path: string; action: string; at: number }
-  | { kind: 'command'; key: string; title: string; command: string; tail: string; at: number; running: boolean }
+  | { kind: 'terminal'; key: string; title: string; entries: TermEntry[]; at: number; running: boolean }
   | { kind: 'pane'; key: string; title: string; paneId: string; paneKind: Pane['kind']; busy: boolean; at: number };
+
+/** One command in the stage's terminal: what was run, what it printed, how it ended. */
+export interface TermEntry { id: string; prompt: string; command: string; output: string; code?: string; running: boolean; ms?: number }
+
+/** The steps that show in the terminal, as a session's scrollback. */
+const TERM_TOOLS = /^(run_command|shell|start_process|read_process|send_input|stop_process|run_tests|ssh_command)$/;
+// eslint-disable-next-line no-control-regex
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g;
+
+/** A terminal step as a scrollback entry. Its output is live while it runs, then its result
+ *  ("exit N" then the output). */
+export function termEntry(m: Message): TermEntry {
+  const t = m.tool!;
+  const running = t.state === 'running';
+  let prompt = '$', command = (t.arg ?? '').trim();
+  if (t.name === 'ssh_command') {
+    const [h, ...rest] = command.split(': ');
+    prompt = (h || 'ssh') + ' $'; command = rest.join(': ');
+  } else if (!/^(run_command|shell|start_process|run_tests)$/.test(t.name)) {
+    prompt = '#'; command = describeStep(t).action.toLowerCase() + (command ? ' ' + command : '');
+  }
+  let output = (running ? t.live : t.result) ?? '';
+  let code: string | undefined;
+  const exit = running ? null : output.match(/^exit (\S+)\n?/);
+  if (exit) { code = exit[1]; output = output.slice(exit[0].length); }
+  else if (!running && t.state === 'error') code = 'error';
+  output = output.replace(ANSI, '').replace(/\r(?!\n)/g, '\n').trimEnd();
+  if (output === '(no output)') output = '';
+  return { id: m.id, prompt, command, output, code, running, ms: t.ms };
+}
 
 /** The last thing a pane is doing or did, as a step line. */
 function doing(p: Pane): string {
@@ -190,16 +220,22 @@ export function stageItems(s: State, chat: Pane | undefined, max = 5): StageItem
       files.add(path);
       const step = describeStep(t);
       items.push({ kind: 'file', key: 'f:' + path, title: path.split('/').pop() || path, path, action: step.action === 'Write' ? 'Written' : step.action === 'Publish' ? 'Published' : 'Edited', at: m.ts });
-    } else if (t.state === 'running' && /^(run_command|start_process|run_tests|ssh_command)$/.test(t.name)) {
-      items.push({ kind: 'command', key: 'c:' + m.id, title: describeStep(t).app, command: clip(t.arg, 120), tail: tail(t.live ?? ''), at: Date.now(), running: true });
     }
+  }
+  // This turn's commands, as one terminal: it stays when they finish, so the work stays in view.
+  let since = chat.messages.length;
+  while (since > 0 && chat.messages[since - 1].role !== 'user') since--;
+  const ran = chat.messages.slice(since).filter((m) => m.tool && TERM_TOOLS.test(m.tool.name));
+  if (ran.length) {
+    const entries = ran.map(termEntry);
+    items.push({ kind: 'terminal', key: 't:' + chat.id, title: 'Terminal', entries, at: ran[ran.length - 1].ts, running: entries.some((e) => e.running) });
   }
   for (const p of Object.values(s.panes)) {
     if (p.parentId === chat.id && p.kind === 'report') items.push({ kind: 'pane', key: 'p:' + p.id, title: p.title, paneId: p.id, paneKind: p.kind, busy: isBusy(p.status), at: p.createdAt });
   }
   // Live work first, then the newest. What finished before your last message is the last turn's:
   // the stage shows the work of this one.
-  const live = (i: StageItem) => (i.kind === 'worker' ? i.status === 'running' || i.status === 'queued' : i.kind === 'command' ? i.running : i.kind === 'pane' && i.busy);
+  const live = (i: StageItem) => (i.kind === 'worker' ? i.status === 'running' || i.status === 'queued' : i.kind === 'terminal' ? i.running : i.kind === 'pane' && i.busy);
   const turn = [...chat.messages].reverse().find((m) => m.role === 'user')?.ts ?? 0;
   return items.filter((i) => live(i) || i.at >= turn).sort((a, b) => Number(live(b)) - Number(live(a)) || b.at - a.at).slice(0, max);
 }

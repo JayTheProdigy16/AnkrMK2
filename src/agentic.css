@@ -256,3 +256,24 @@ span.ag-chip { cursor: default; }
 .ag-window-slot { display: grid; place-items: center; border: 1px dashed rgb(255 255 255 / 0.12); background: rgb(8 10 14 / 0.35); box-shadow: none; }
 .ag-window-note { color: var(--fg-3); font-size: 13px; padding: 20px; text-align: center; max-width: 520px; }
 .ag-window-note.err { color: var(--err); }
+
+/* ── The terminal: this turn's commands as scrollback ── */
+.ag-preview.p-term .ag-preview-screen { background: rgb(7 9 13 / 0.94); padding: 0; }
+.ag-term { position: absolute; inset: 0; padding: 12px 14px; overflow: hidden; font: 11px/1.5 var(--mono); color: var(--fg-2); text-align: left; }
+.ag-preview.large .ag-term { padding: 18px 22px; font-size: 12.5px; }
+.ag-term.full { position: static; height: 100%; overflow: auto; padding: 18px 22px; font-size: 13px; user-select: text; cursor: text; }
+.ag-term-body { background: rgb(7 9 13 / 0.94); border: 1px solid var(--glass-line); }
+.ag-term-cmd + .ag-term-cmd { margin-top: 10px; }
+.ag-term-cmd { animation: fade 0.2s var(--ease); }
+.ag-term-line { display: flex; gap: 8px; align-items: baseline; color: var(--fg); }
+.ag-term-ps { flex: none; color: hsl(150 52% 60%); font-weight: 600; }
+.ag-term-cmd.failed .ag-term-ps { color: var(--err); }
+.ag-term-text { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ag-preview:not(.large) .ag-term-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ag-term-exit { flex: none; color: var(--err); font-size: 0.92em; }
+.ag-term-ms { flex: none; color: var(--fg-3); font-size: 0.92em; }
+.ag-term-out { margin-top: 3px; color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ag-term:not(.full) .ag-term-out { color: var(--fg-3); }
+.ag-preview.large .ag-term-out { color: var(--fg-2); }
+.ag-term-cursor { display: inline-block; width: 0.6em; height: 1.15em; margin-left: 1px; vertical-align: text-bottom; background: var(--fg-2); animation: blink 1.05s steps(1) infinite; }
+.ag-term.clipped:not(.full) { mask-image: linear-gradient(to bottom, transparent 0, #000 44px); }

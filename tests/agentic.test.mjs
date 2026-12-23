@@ -117,10 +117,34 @@ check('the stage: live workers first, finished ones from activity, written files
   assert.ok(keys.includes('worker:Old worker'));
   assert.equal(items.filter((i) => i.kind === 'file').length, 1, 'the same file is shown once');
   assert.equal(items.find((i) => i.kind === 'file').path, 'docs/a.md');
-  const cmd = items.find((i) => i.kind === 'command');
-  assert.ok(cmd.running && cmd.tail.includes('PASS two'));
+  const term = items.find((i) => i.kind === 'terminal');
+  assert.ok(term.running && term.entries[0].running && term.entries[0].output.includes('PASS two'));
+  assert.equal(term.entries[0].command, 'npm test');
   assert.equal(items.find((i) => i.title === 'Live worker').doing, 'Search “q”');
   assert.ok(A.stageItems(s, s.panes[chat.id], 2).length === 2);
+});
+
+check('the terminal keeps this turn\'s commands after they finish, with how each ended', () => {
+  let s = base();
+  const chat = makePane({ ws: 'w1', title: 'Lead', messages: [
+    { ...tool('run_command', 'echo old', 'done', { result: 'exit 0\nold' }), ts: 100 },
+    { id: 'u2', role: 'user', text: 'next', ts: 200 },
+    { ...tool('run_command', 'ls', 'done', { result: 'exit 0\na.md\nb.md', ms: 40 }), ts: 300 },
+    { ...tool('run_command', 'false', 'done', { result: 'exit 1\n(no output)' }), ts: 310 },
+    { ...tool('ssh_command', 'box: uptime', 'done', { result: 'exit 0\n\x1b[1mup 3 days\x1b[0m' }), ts: 320 },
+    { ...tool('read_file', 'a.md', 'done', { result: 'x' }), ts: 330 },
+  ] });
+  s = reducer(s, { type: 'addPanes', panes: [chat], place: false });
+  const items = A.stageItems(s, s.panes[chat.id]);
+  const term = items.find((i) => i.kind === 'terminal');
+  assert.ok(term && !term.running, 'finished commands stay on the stage');
+  assert.deepEqual(term.entries.map((e) => e.command), ['ls', 'false', 'uptime'], 'only this turn, only commands');
+  assert.deepEqual(term.entries.map((e) => e.code), ['0', '1', '0']);
+  assert.equal(term.entries[0].output, 'a.md\nb.md');
+  assert.equal(term.entries[1].output, '');
+  assert.equal(term.entries[2].prompt, 'box $');
+  assert.equal(term.entries[2].output, 'up 3 days', 'escape codes are dropped');
+  assert.equal(A.composition(s.panes[chat.id], undefined, items.length), 'working');
 });
 
 check('compositions and the ring', () => {

@@ -8,7 +8,7 @@
  */
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, uid, isBusy, makePane, wsFolder, type Message, type Pane, type State } from '../lib/store';
-import { agentChat, composition, describeStep, greeting, ringState, shelfPanes, stageItems, threadItems, type RingState, type StageItem, type StepApp } from '../lib/agentic';
+import { agentChat, composition, describeStep, greeting, ringState, shelfPanes, stageItems, threadItems, type RingState, type StageItem, type StepApp, type TermEntry } from '../lib/agentic';
 import { answerQuestion, useConnected, useNodes } from '../lib/nodes';
 import { followBottom } from '../lib/followBottom';
 import { md } from '../lib/markdown';
@@ -66,14 +66,26 @@ export function AgenticWorkspace({ state }: { state: State }) {
   const winByKey = useMemo(() => new Map(windows.map((w) => [w.key, w])), [windows]);
   const shownWin = frontWin ? winByKey.get(frontWin) : undefined;
   const stageWins = recentWins.map((k) => winByKey.get(k)).filter((w): w is DesktopWindow => !!w).slice(0, Math.max(0, 5 - stage.length));
+  // The turn's terminal can be brought in front too, full size.
+  const [termFront, setTermFront] = useState(false);
+  const term = stage.find((i): i is Extract<StageItem, { kind: 'terminal' }> => i.kind === 'terminal');
+  const shownTerm = termFront && !front && !shownWin ? term : undefined;
   const bringWindow = (w: DesktopWindow) => {
     if (ws.front) d({ type: 'front', id: null });
+    setTermFront(false);
     setFrontWin(w.key);
     setRecentWins((r) => [w.key, ...r.filter((k) => k !== w.key)].slice(0, 5));
   };
-  const comp = composition(chat, front ?? shownWin, stage.length + stageWins.length);
-  // A pane brought in front takes the stage from a window.
-  useEffect(() => { if (front) setFrontWin(null); }, [front]);
+  const bringTerminal = () => {
+    if (ws.front) d({ type: 'front', id: null });
+    setFrontWin(null);
+    setTermFront(true);
+  };
+  const comp = composition(chat, front ?? shownWin ?? shownTerm, stage.length + stageWins.length);
+  // A pane brought in front takes the stage from a window or the terminal.
+  useEffect(() => { if (front) { setFrontWin(null); setTermFront(false); } }, [front]);
+  // A new turn has a new terminal: the old one doesn't stay in front.
+  useEffect(() => { if (!term) setTermFront(false); }, [term]);
   // Coming back to Ankr (a click on the conversation) sends the window in front back to wait.
   useEffect(() => {
     const back = () => setFrontWin(null);
@@ -101,6 +113,8 @@ export function AgenticWorkspace({ state }: { state: State }) {
         const inFront = !!t?.closest('.ag-front');
         if (busy && chat?.runId && !inFront) { e.preventDefault(); stop(chat); }
         else if (front && !editing) { e.preventDefault(); d({ type: 'front', id: null }); }
+        // The field keeps the keyboard while the terminal is in front, so Escape there sends it back too.
+        else if (termFront && (!editing || t === field.current)) { e.preventDefault(); setTermFront(false); }
         return;
       }
       if (editing || e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
@@ -109,12 +123,12 @@ export function AgenticWorkspace({ state }: { state: State }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, chat, front, state.palette, d]);
+  }, [busy, chat, front, termFront, state.palette, d]);
 
   useEffect(() => { if (!front) field.current?.focus({ preventScroll: true }); }, [front, comp]);
 
   return (
-    <div className={`agentic c-${comp}${front || shownWin ? ' has-front' : ''}`}>
+    <div className={`agentic c-${comp}${front || shownWin || shownTerm ? ' has-front' : ''}`}>
       <Backdrop />
       <StatusCorner state={state} />
       <aside className="ag-conv" aria-label="Conversation">
@@ -134,7 +148,8 @@ export function AgenticWorkspace({ state }: { state: State }) {
       <section className="ag-stage" aria-label="Stage">
         {front ? <Front pane={front} state={state} wsName={wsFolder(ws)} wsNode={wsNode} />
           : shownWin ? <WindowFront key={shownWin.key} w={shownWin} onBack={() => setFrontWin(null)} />
-          : stage.length || stageWins.length ? <Previews items={stage} wins={stageWins} chat={chat} onWindow={bringWindow} /> : null}
+          : shownTerm ? <TerminalFront item={shownTerm} wsName={wsFolder(ws)} onBack={() => setTermFront(false)} />
+          : stage.length || stageWins.length ? <Previews items={stage} wins={stageWins} chat={chat} onWindow={bringWindow} onTerminal={bringTerminal} /> : null}
       </section>
       <Shelf state={state} chat={chat} windows={windows} frontWin={frontWin} onWindow={(w) => (frontWin === w.key ? setFrontWin(null) : bringWindow(w))} />
     </div>
@@ -328,9 +343,9 @@ function Field({ chat, wsId, wsName, question, inputRef, connected }: {
   );
 }
 
-function Previews({ items, wins, chat, onWindow }: { items: StageItem[]; wins: DesktopWindow[]; chat?: Pane; onWindow: (w: DesktopWindow) => void }) {
+function Previews({ items, wins, chat, onWindow, onTerminal }: { items: StageItem[]; wins: DesktopWindow[]; chat?: Pane; onWindow: (w: DesktopWindow) => void; onTerminal: () => void }) {
   const cards = [
-    ...(chat ? items.map((it) => (large: boolean) => <Preview key={it.key} item={it} chat={chat} large={large} />) : []),
+    ...(chat ? items.map((it) => (large: boolean) => <Preview key={it.key} item={it} chat={chat} large={large} onTerminal={onTerminal} />) : []),
     ...wins.map((w) => (large: boolean) => <WindowPreview key={w.key} w={w} large={large} onOpen={() => onWindow(w)} />),
   ];
   const [lead, ...rest] = cards;
@@ -398,7 +413,54 @@ function Backdrop() {
   );
 }
 
-function Preview({ item, chat, large }: { item: StageItem; chat: Pane; large?: boolean }) {
+/** The turn's commands as a terminal's scrollback, the newest at the bottom. `full` is the view in
+ *  front: everything, selectable, scrollable; otherwise the end of it, pinned to the newest line. */
+function Terminal({ entries, full, large }: { entries: TermEntry[]; full?: boolean; large?: boolean }) {
+  const el = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const shown = full ? entries : entries.slice(large ? -12 : -3);
+  const cap = full ? Infinity : large ? 4000 : 600;
+  useLayoutEffect(() => {
+    const t = el.current;
+    if (!t) return;
+    if (stick.current) t.scrollTop = t.scrollHeight;
+    t.classList.toggle('clipped', t.scrollTop > 0); // older lines above: fade them out at the top
+  });
+  return (
+    <div className={'ag-term' + (full ? ' full' : '')} ref={el}
+      onScroll={full ? (e) => { const t = e.currentTarget; stick.current = t.scrollHeight - t.scrollTop - t.clientHeight < 24; } : undefined}>
+      {shown.map((e) => {
+        const out = e.output.length > cap ? '…' + e.output.slice(-cap) : e.output;
+        const failed = !e.running && e.code !== undefined && e.code !== '0';
+        return (
+          <div key={e.id} className={'ag-term-cmd' + (failed ? ' failed' : '') + (e.running ? ' running' : '')}>
+            <div className="ag-term-line">
+              <span className="ag-term-ps">{e.prompt}</span>
+              <span className="ag-term-text">{e.command}</span>
+              {failed && <span className="ag-term-exit">{e.code === 'error' ? 'failed' : 'exit ' + e.code}</span>}
+              {!e.running && e.ms != null && e.ms >= 1000 && <span className="ag-term-ms">{(e.ms / 1000).toFixed(1)}s</span>}
+            </div>
+            {(out || e.running) && <div className="ag-term-out">{out}{e.running && <span className="ag-term-cursor" />}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function TerminalFront({ item, wsName, onBack }: { item: Extract<StageItem, { kind: 'terminal' }>; wsName: string; onBack: () => void }) {
+  return (
+    <div className="ag-front">
+      <div className="ag-front-cap">
+        <I.Terminal /><span>Terminal<span className="ag-win-title"> · {wsName} · {item.entries.length} command{item.entries.length === 1 ? '' : 's'}</span></span>
+        <button className="ag-ghost" title="Send it back (Esc)" onClick={onBack}><I.Minimize /> Back</button>
+      </div>
+      <div className="ag-front-body ag-term-body"><Terminal entries={item.entries} full /></div>
+    </div>
+  );
+}
+
+function Preview({ item, chat, large, onTerminal }: { item: StageItem; chat: Pane; large?: boolean; onTerminal: () => void }) {
   const d = useDispatch();
   const open = () => {
     if (item.kind === 'worker') {
@@ -406,11 +468,13 @@ function Preview({ item, chat, large }: { item: StageItem; chat: Pane; large?: b
       else void openSubagent(d, chat.id, item.key.slice(2), item.title);
     } else if (item.kind === 'file') d({ type: 'openArtifacts', ws: chat.ws, file: item.path, target: chat.id });
     else if (item.kind === 'pane') d({ type: 'front', id: item.paneId });
+    else if (item.kind === 'terminal') onTerminal();
   };
-  const app: StepApp = item.kind === 'worker' ? 'Workers' : item.kind === 'file' ? 'Files' : item.kind === 'command' ? (item.title as StepApp) : 'Reports';
-  const state = item.kind === 'worker' ? item.status : item.kind === 'command' ? 'running' : item.kind === 'pane' && item.busy ? 'running' : 'done';
+  const app: StepApp = item.kind === 'worker' ? 'Workers' : item.kind === 'file' ? 'Files' : item.kind === 'terminal' ? 'Terminal' : 'Reports';
+  const lastFailed = item.kind === 'terminal' && (() => { const e = item.entries[item.entries.length - 1]; return !e.running && e.code !== undefined && e.code !== '0'; })();
+  const state = item.kind === 'worker' ? item.status : item.kind === 'terminal' ? (item.running ? 'running' : lastFailed ? 'failed' : 'done') : item.kind === 'pane' && item.busy ? 'running' : 'done';
   return (
-    <button className={'ag-preview' + (large ? ' large' : '') + ' p-' + state} onClick={open} disabled={item.kind === 'command'}>
+    <button className={'ag-preview' + (large ? ' large' : '') + ' p-' + state + (item.kind === 'terminal' ? ' p-term' : '')} onClick={open}>
       <div className="ag-preview-screen">
         {item.kind === 'worker' && <>
           <div className="ag-preview-doing">{item.doing}</div>
@@ -420,7 +484,7 @@ function Preview({ item, chat, large }: { item: StageItem; chat: Pane; large?: b
           {item.tail && <pre>{item.tail}</pre>}
         </>}
         {item.kind === 'file' && <div className="ag-preview-file"><I.Doc width={large ? 40 : 26} height={large ? 40 : 26} /><span>{item.path}</span></div>}
-        {item.kind === 'command' && <><div className="ag-preview-doing mono">$ {item.command}</div>{item.tail && <pre>{item.tail}</pre>}</>}
+        {item.kind === 'terminal' && <Terminal entries={item.entries} large={large} />}
         {item.kind === 'pane' && <div className="ag-preview-file"><I.Doc width={large ? 40 : 26} height={large ? 40 : 26} /><span>{item.busy ? 'Writing…' : 'Report'}</span></div>}
       </div>
       <div className="ag-preview-cap">
@@ -429,6 +493,7 @@ function Preview({ item, chat, large }: { item: StageItem; chat: Pane; large?: b
         <span className="ag-preview-state">
           {state === 'running' || state === 'queued' ? <span className="spin" /> : state === 'failed' ? <I.Close /> : <I.Check />}
           {item.kind === 'file' && <em>{item.action}</em>}
+          {item.kind === 'terminal' && <em>{item.entries.length} command{item.entries.length === 1 ? '' : 's'}</em>}
         </span>
       </div>
     </button>
