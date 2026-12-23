@@ -9,6 +9,7 @@
  * `cua-driver kwin-capture on` for exact window pictures and activation.
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import type { DesktopConfig, DesktopWindow } from './types.ts';
 import { putImage, treeSection } from './images.ts';
 import { markPoints } from './png.ts';
@@ -123,14 +124,93 @@ export class Desktop {
     return app === 'ankr' || (this.cfg.hideApps ?? []).some((h) => app.includes(h.toLowerCase()));
   }
 
+  /**
+   * Window ids that stay put. On KWin the driver numbers windows by their place in the compositor's
+   * list, so when one closes (or a notification or Ankr's own window comes and goes) the others are
+   * renumbered: an id kept from an earlier list would then reach a different window. Ankr gives
+   * each window its own id instead (the driver's, the first time it is seen) and follows windows
+   * from list to list (same app, same order, title and place), translating on every call.
+   */
+  private seen: { sid: number; pid: number; raw: number; title: string; x: number; y: number; w: number; h: number }[] = [];
+  /** Popups and menus (not in the list) by their id as shown: the driver's id. */
+  private popups = new Map<string, number>();
+  /** Ids of windows that have closed: never given to another window. */
+  private gone = new Set<string>();
+
+  private used(pid: number, sid: number) {
+    const k = `${pid}:${sid}`;
+    return this.gone.has(k) || this.popups.has(k) || this.seen.some((s) => s.pid === pid && s.sid === sid);
+  }
+
+  private fresh(pid: number, raw: number) {
+    let sid = raw;
+    while (this.used(pid, sid)) sid++;
+    return sid;
+  }
+
+  /** Follow the windows of a new list from the last one: returns each one's own id. */
+  private track(list: { pid: number; raw: number; title: string; x: number; y: number; w: number; h: number }[]): number[] {
+    const sids: number[] = new Array(list.length);
+    const next: typeof this.seen = [];
+    for (const pid of new Set(list.map((w) => w.pid))) {
+      const now = list.map((w, i) => ({ w, i })).filter((e) => e.w.pid === pid).sort((a, b) => a.w.raw - b.w.raw);
+      const old = this.seen.filter((s) => s.pid === pid).sort((a, b) => a.raw - b.raw);
+      // Line the app's windows up in order (the driver's numbering keeps it): the same title is
+      // the best match, a changed title (the page changed) still a match; a window with no match
+      // opened or closed.
+      const n = old.length, m = now.length, SKIP = 1.2;
+      const cost = (o: (typeof old)[number], w: (typeof list)[number]) => (o.title === w.title ? 0 : 1) + (o.x === w.x && o.y === w.y && o.w === w.w && o.h === w.h ? 0 : 0.5);
+      const dp = Array.from({ length: n + 1 }, (_, i) => Array.from({ length: m + 1 }, (_, j) => (i + j) * SKIP));
+      for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) dp[i][j] = Math.min(dp[i - 1][j] + SKIP, dp[i][j - 1] + SKIP, dp[i - 1][j - 1] + cost(old[i - 1], now[j - 1].w));
+      const match = new Map<number, (typeof old)[number]>();
+      for (let i = n, j = m; i > 0 && j > 0;) {
+        if (dp[i][j] === dp[i - 1][j - 1] + cost(old[i - 1], now[j - 1].w)) { match.set(j - 1, old[i - 1]); i--; j--; }
+        else if (dp[i][j] === dp[i - 1][j] + SKIP) i--;
+        else j--;
+      }
+      for (const o of old) if (![...match.values()].includes(o)) this.gone.add(`${pid}:${o.sid}`);
+      now.forEach(({ w, i }, j) => {
+        const sid = match.get(j)?.sid ?? this.fresh(pid, w.raw);
+        sids[i] = sid;
+        next.push({ ...w, sid });
+      });
+    }
+    for (const o of this.seen) if (!list.some((w) => w.pid === o.pid)) this.gone.add(`${o.pid}:${o.sid}`);
+    this.seen = next;
+    if (this.gone.size > 2000) this.gone = new Set([...this.gone].slice(-1000));
+    return sids;
+  }
+
+  /** The id to show for a popup the driver named (a menu or dialog it opened). */
+  adopt(pid: number, raw: number): number {
+    const s = this.seen.find((w) => w.pid === pid && w.raw === raw);
+    if (s) return s.sid;
+    for (const [k, r] of this.popups) if (r === raw && k.startsWith(`${pid}:`)) return Number(k.split(':')[1]);
+    const sid = this.fresh(pid, raw);
+    this.popups.set(`${pid}:${sid}`, raw);
+    if (this.popups.size > 200) this.popups.delete(this.popups.keys().next().value!);
+    return sid;
+  }
+
+  /** The driver's id now for a window id Ankr gave out; undefined when that window has closed. */
+  private raw(pid: number, sid: number): number | undefined {
+    const s = this.seen.find((w) => w.pid === pid && w.sid === sid);
+    if (s) return s.raw;
+    const p = this.popups.get(`${pid}:${sid}`);
+    if (p != null) return p;
+    return this.gone.has(`${pid}:${sid}`) ? undefined : sid;
+  }
+
   /** Top-level windows, front first. Cached briefly: the stage and shelf ask often. */
   async windows(maxAgeMs = 700): Promise<DesktopWindow[]> {
     if (Date.now() - this.list.at < maxAgeMs) return this.list.windows;
     this.list.pending ??= this.mcp.call('list_windows', {}).then((r) => {
       this.lastError = r.error ?? '';
-      const raw: any[] = r.structured?.windows ?? [];
-      const windows = raw.map((w): DesktopWindow => ({
-        key: `${w.pid}:${w.window_id}`, pid: Number(w.pid), id: Number(w.window_id), title: String(w.title ?? ''), app: String(w.app_name ?? ''),
+      const raw: any[] = r.error ? [] : r.structured?.windows ?? [];
+      const geom = (w: any) => ({ x: Number(w.bounds?.x ?? w.x ?? 0), y: Number(w.bounds?.y ?? w.y ?? 0), w: Number(w.bounds?.width ?? w.width ?? 0), h: Number(w.bounds?.height ?? w.height ?? 0) });
+      const sids = r.error ? [] : this.track(raw.map((w) => ({ pid: Number(w.pid), raw: Number(w.window_id), title: String(w.title ?? ''), ...geom(w) })));
+      const windows = raw.map((w, i): DesktopWindow => ({
+        key: `${w.pid}:${sids[i]}`, pid: Number(w.pid), id: sids[i], title: String(w.title ?? ''), app: String(w.app_name ?? ''),
         x: Number(w.bounds?.x ?? w.x ?? 0), y: Number(w.bounds?.y ?? w.y ?? 0), w: Number(w.bounds?.width ?? w.width ?? 0), h: Number(w.bounds?.height ?? w.height ?? 0),
         z: typeof w.z_index === 'number' ? w.z_index : null, onScreen: w.is_on_screen !== false,
       })).filter((w) => !this.hidden(w));
@@ -147,7 +227,7 @@ export class Desktop {
     const c = this.shots.get(key);
     if (c?.url && Date.now() - c.at < maxAgeMs) return c.url;
     if (c?.pending) return c.pending;
-    const pending = this.mcp.call('get_window_state', { pid, window_id: id, include_screenshot: true, include_accessibility_tree: false, max_image_dimension: Math.max(64, Math.min(1600, max)) }, 10_000)
+    const pending = this.call('get_window_state', { pid, window_id: id, include_screenshot: true, include_accessibility_tree: false, max_image_dimension: Math.max(64, Math.min(1600, max)) }, 10_000)
       .then((r) => {
         const img = r.images[0];
         const url = img ? `data:${img.mime};base64,${img.data}` : c?.url;
@@ -167,7 +247,7 @@ export class Desktop {
   }
 
   async front(pid: number, id: number): Promise<string | undefined> {
-    return (await this.mcp.call('bring_to_front', { pid, window_id: id })).error;
+    return (await this.call('bring_to_front', { pid, window_id: id })).error;
   }
 
   /** Put a window on the stage (`rect` in desktop coordinates) and in front. Remembers where it was. */
@@ -177,7 +257,7 @@ export class Desktop {
       const w = (await this.windows(0)).find((x) => x.key === key);
       if (w) this.staged.set(key, { pid, id, x: w.x, y: w.y, w: w.w, h: w.h });
     }
-    const r = await this.mcp.call('set_window_frame', { pid, window_id: id, x: Math.round(rect.x), y: Math.round(rect.y), width: Math.max(1, Math.round(rect.w)), height: Math.max(1, Math.round(rect.h)) });
+    const r = await this.call('set_window_frame', { pid, window_id: id, x: Math.round(rect.x), y: Math.round(rect.y), width: Math.max(1, Math.round(rect.w)), height: Math.max(1, Math.round(rect.h)) });
     const front = await this.front(pid, id);
     this.list.at = 0;
     return r.error ?? front;
@@ -187,16 +267,25 @@ export class Desktop {
   async restore(): Promise<string[]> {
     const errors: string[] = [];
     for (const [key, s] of this.staged) {
-      const r = await this.mcp.call('set_window_frame', { pid: s.pid, window_id: s.id, x: s.x, y: s.y, width: s.w, height: s.h });
-      if (r.error && !/no (such )?window|not found|unknown window/i.test(r.error)) errors.push(`${key}: ${r.error}`);
+      const r = await this.call('set_window_frame', { pid: s.pid, window_id: s.id, x: s.x, y: s.y, width: s.w, height: s.h });
+      if (r.error && !/no (such )?window|not found|unknown window|not open any more/i.test(r.error)) errors.push(`${key}: ${r.error}`);
     }
     this.staged.clear();
     this.list.at = 0;
     return errors;
   }
 
-  /** Call any driver tool on this desktop's session. */
-  call(name: string, args: Record<string, unknown>, timeoutMs?: number) { return this.mcp.call(name, args, timeoutMs); }
+  /** Call any driver tool on this desktop's session (window ids are Ankr's, translated here). */
+  async call(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<CallResult> {
+    if (args.window_id != null && args.pid != null && name !== 'list_windows') {
+      const pid = Number(args.pid), sid = Number(args.window_id);
+      await this.windows(150);
+      const raw = this.raw(pid, sid);
+      if (raw === undefined) return { text: '', images: [], error: `window ${pid}:${sid} is not open any more` };
+      args = { ...args, window_id: raw };
+    }
+    return this.mcp.call(name, args, timeoutMs);
+  }
 
   private healthCache?: { at: number; h: Health };
   /** What works on this desktop, from the driver's own health_report (cached for a minute). */
@@ -275,6 +364,10 @@ const VIEW_PX = 960;
 
 /** Each window's latest screenshot, so x/y read off it reach exactly that point (the driver's capture_id). */
 const captures = new Map<string, { id: string; w: number; h: number }>();
+/** Windows with a current zoom picture (op zoom), whose x/y act can take with zoomed: true. */
+const zooms = new Set<string>();
+/** Pixel clicks in a row, per window, that changed nothing. */
+const misses = new Map<string, number>();
 
 /** The driver could not deliver this in the background; foreground delivery (activate, then input) can. */
 const needsForeground = (r: { text: string; error?: string }) =>
@@ -301,28 +394,119 @@ async function deliver(d: Desktop, app: string, name: string, args: Record<strin
  */
 async function view(d: Desktop, target: { pid: number; window_id: number }, opts: { query?: string; tree?: boolean; mark?: { x: number; y: number }[] } = {}): Promise<string> {
   const tree = opts.tree !== false;
-  const r = await d.call('get_window_state', {
+  const read = (extra: Record<string, unknown> = {}) => d.call('get_window_state', {
     ...target, include_screenshot: true, include_accessibility_tree: tree, max_image_dimension: VIEW_PX,
-    ...(tree ? { max_elements: 250 } : {}), ...(opts.query ? { query: opts.query } : {}),
+    ...(tree ? { max_elements: 250 } : {}), ...(opts.query ? { query: opts.query } : {}), ...extra,
   }, 20_000);
+  let r = await read();
   if (r.error) return `error: ${r.error}`;
+  const empty = (t: string) => tree && !opts.query && (Number(t.match(/elements=(\d+)/)?.[1] ?? 99) <= 1 || /atspi_tree_empty/.test(t));
+  // An app's accessibility tree can come up lazily (Chromium builds it on first use) or the walk
+  // can run out of time on a heavy page: read once more, with longer, before going without.
+  if (empty(r.text)) {
+    await sleep(300);
+    const again = await read({ timeout_ms: 3000 });
+    if (!again.error && !empty(again.text)) r = again;
+  }
   const s = r.structured ?? {};
   const key = `${target.pid}:${target.window_id}`;
   let img = r.images[0];
+  const shot = img ? createHash('sha1').update(img.data).digest('hex') : undefined;
   // Where the last pointer action landed, drawn on the picture, so a miss is plain to see.
   const marked = img && opts.mark?.length && /png/.test(img.mime) ? markPoints(img.data, opts.mark) : undefined;
   if (img && marked) img = { ...img, data: marked };
+  zooms.delete(key);
   if (img && s.capture_id) captures.set(key, { id: String(s.capture_id), w: Number(s.screenshot_width), h: Number(s.screenshot_height) });
-  const head = `Window ${key} "${s.window_title ?? ''}" (${s.app_name ?? 'app'})${img ? `: screenshot ${s.screenshot_width}x${s.screenshot_height} px follows; x/y for act are pixels in it.${marked ? ' The red ring marks where your last pointer action landed.' : ''}` : ': no screenshot came back.'}`;
-  const degraded = /"degraded":\s*true|degraded_reason/.test(r.text) || s.degraded;
-  const controls = !tree ? '' : treeSection(`\n\nControls (use element_token "<snapshot>:<row>"; prefer it over x/y):\n${capped(r.text, 9_000)}${degraded ? '\n(The tree is degraded: this app exposes few controls. Use the screenshot and x/y.)' : ''}`);
+  const title = String(s.window_title ?? '');
+  const head = `Window ${key} "${title}" (${s.app_name ?? 'app'})${img ? `: screenshot ${s.screenshot_width}x${s.screenshot_height} px follows; x/y for act are pixels in it.${marked ? ' The red ring marks where your last pointer action landed.' : ''}` : ': no screenshot came back.'}`;
+  const others = tree ? (await d.windows(250)).filter((w) => w.pid === target.pid && w.key !== key).map((w) => w.title) : [];
+  const shaped = tree ? ownWindow(r.text, title, others) : { text: r.text, own: false };
+  const text = shaped.text;
+  // The tab list, when this tree surely holds this window's own (and all of it).
+  const found = [...text.matchAll(/\] page tab "([^"]*)"/g)].map((m) => m[1]);
+  const tabs = tree && !opts.query && shaped.own && found.length ? found : undefined;
+  const prev = looks.get(key);
+  looks.set(key, { title, tabs: opts.query ? prev?.tabs : tabs, shot });
+  const degraded = empty(text) || /"degraded":\s*true/.test(r.text) || s.degraded;
+  const controls = !tree ? '' : treeSection(`\n\nControls (use element_token "<snapshot>:<row>"; prefer it over x/y):\n${capped(text, 9_000)}${degraded ? '\n(No controls came back for this window this time: use keyboard shortcuts first; for a small target, zoom on it before clicking.)' : ''}`);
   return `${head}${img ? `\n${putImage(img.mime, img.data)}` : ''}${controls}`;
+}
+
+/** What each window looked like at its last view: its title, tabs (browsers) and picture. */
+const looks = new Map<string, { title: string; tabs?: string[]; shot?: string }>();
+
+/**
+ * The tree of this window only, shaped to be read. When the driver cannot tell an app's windows
+ * apart (two browser windows, both maximised) it walks the whole app: every window's controls, one
+ * after another, so the other window's tabs and buttons would be offered as this one's. Keep the
+ * frame named like this window (or, when its name lags behind the title, the one frame no other
+ * window of the app is named like); rows keep their numbers, so tokens still work. A web page's
+ * own rows are shortened, so the browser's controls after it (its tabs) still fit, and the memory
+ * noise in tab names goes. `own` is false when the tree may hold other windows' controls.
+ */
+export function ownWindow(tree: string, title: string, others: string[] = []): { text: string; own: boolean } {
+  let lines = tree.replace(/ - Memory usage - [\d.]+ [KMG]B/g, '').replace(/^window_id=\d+ pid=\d+ /m, '').split('\n');
+  const isRow = (l: string) => /^\s*- /.test(l) || /^\s{2,}\S/.test(l);
+  const top = (l: string) => /^- \[\d+\] /.test(l);
+  const tops = lines.flatMap((l, i) => (top(l) ? [i] : []));
+  let own = tops.length < 2;
+  if (!own) {
+    const name = (i: number) => lines[i].match(/^- \[\d+\] [^"]*"(.*?)"/)?.[1] ?? '';
+    const t = title.trim();
+    const named = tops.filter((i) => /[^\s\ufffc]/.test(name(i)));
+    const left = named.filter((i) => !others.includes(name(i)));
+    const pick = tops.find((i) => name(i) === t) ?? tops.find((i) => !!t && !!name(i) && (name(i).startsWith(t) || t.startsWith(name(i))))
+      ?? (left.length === 1 ? left[0] : undefined);
+    if (pick !== undefined) {
+      let end = pick + 1;
+      while (end < lines.length && isRow(lines[end]) && !top(lines[end])) end++;
+      const first = lines.findIndex(isRow);
+      let last = lines.length - 1;
+      while (last > 0 && !isRow(lines[last])) last--;
+      lines = [...lines.slice(0, first), ...lines.slice(pick, end), `(Only this window's controls are listed: ${tops.length - 1} other window${tops.length > 2 ? 's' : ''} of this app left out.)`, ...lines.slice(last + 1)];
+      own = true;
+    }
+  }
+  // A page's rows past about 5,000 characters: left out, so what follows (a browser's tabs) is shown.
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    out.push(lines[i]);
+    const doc = lines[i].match(/^(\s*)- \[\d+\] document web /);
+    if (!doc) continue;
+    let j = i + 1, size = 0, kept = 0;
+    while (j < lines.length && isRow(lines[j]) && (lines[j].match(/^\s*/)![0].length > doc[1].length)) {
+      if (size < 5000) { out.push(lines[j]); size += lines[j].length; kept++; }
+      j++;
+    }
+    const cut = j - i - 1 - kept;
+    if (cut > 0) out.push(`${doc[1]}  (… ${cut} more rows of this page left out: look with query to find one)`);
+    i = j - 1;
+  }
+  return { text: out.join('\n'), own };
+}
+
+/** A line on what an act changed in the window, from its last view and this one. */
+function changed(before: { title: string; tabs?: string[]; shot?: string } | undefined, key: string): string {
+  const now = looks.get(key);
+  if (!before || !now) return '';
+  const out: string[] = [];
+  if (before.title !== now.title) out.push(`title "${before.title}" → "${now.title}"`);
+  if (before.tabs && now.tabs && before.tabs.join('\0') !== now.tabs.join('\0')) {
+    const lost = before.tabs.filter((t) => !now.tabs!.includes(t)), added = now.tabs.filter((t) => !before.tabs!.includes(t));
+    out.push(`tabs ${before.tabs.length} → ${now.tabs.length}${lost.length ? ` (closed: ${lost.map((t) => `"${t}"`).join(', ')})` : ''}${added.length ? ` (new: ${added.map((t) => `"${t}"`).join(', ')})` : ''}`);
+  }
+  if (out.length) return `Changed: ${out.join('; ')}.`;
+  return before.shot && before.shot === now.shot ? 'Nothing changed: the window looks exactly as before this action.' : '';
 }
 
 /** The driver call for one act, or an error message. */
 function actCall(a: Record<string, any>, target: { pid: number; window_id: number }, key: string): [string, Record<string, unknown>] | string {
   const cap = captures.get(key);
-  const point = a.x != null && a.y != null ? { x: Number(a.x), y: Number(a.y), ...(cap ? { capture_id: cap.id } : {}) } : undefined;
+  // x/y in the zoomed picture (op zoom): the driver maps them back onto the window.
+  const zoomed = !!a.zoomed && !a.element_token;
+  if (zoomed && !zooms.has(key)) return 'error: zoomed is for x/y in a zoom picture, and there is none current for this window (each look or act replaces it). Nothing was sent. Zoom first (op zoom), then act with zoomed: true.';
+  if (zoomed && !['click', 'type'].includes(String(a.action))) return 'error: zoomed works for click and type only. Nothing was sent; use x/y in the screenshot for this.';
+  const point = a.x != null && a.y != null ? { x: Number(a.x), y: Number(a.y), ...(zoomed ? { from_zoom: true } : cap ? { capture_id: cap.id } : {}) } : undefined;
   const where = a.element_token ? { element_token: String(a.element_token) } : point ?? {};
   switch (String(a.action ?? '')) {
     case 'click': {
@@ -396,6 +580,18 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
   const key = `${target.pid}:${target.window_id}`;
   if (op === 'look') return view(d, target, { query: a.query ? String(a.query) : undefined, tree: a.tree !== false });
   if (op === 'capture') return view(d, target, { tree: false });
+  if (op === 'zoom') {
+    if ([a.x, a.y, a.to_x, a.to_y].some((v) => v == null)) return 'error: zoom needs x, y (top left) and to_x, to_y (bottom right) of a region in the latest screenshot of the window.';
+    const region = { x1: Number(a.x), y1: Number(a.y), x2: Number(a.to_x), y2: Number(a.to_y) };
+    let z = await d.call('zoom', { ...target, ...region }, 15_000);
+    // The zoom is cut from the window's latest screenshot in this session: take one when there is none.
+    if (/context_missing|no current snapshot/i.test(`${z.error ?? ''}${z.text}`)) { await view(d, target, { tree: false }); z = await d.call('zoom', { ...target, ...region }, 15_000); }
+    const img = z.images[0];
+    if (z.error || !img) return `error: ${z.error ?? 'no picture came back'}`;
+    zooms.add(key);
+    const sz = z.structured ?? {};
+    return `Zoom on (${region.x1},${region.y1})–(${region.x2},${region.y2}) of window ${key}'s screenshot: ${sz.width ?? '?'}x${sz.height ?? '?'} px picture follows. To click or type at something in it, act with zoomed: true and x/y pixels in THIS picture (until the next look or act). A smaller region magnifies more.\n${putImage(img.mime, img.data)}`;
+  }
   if (op === 'act') {
     const h = await d.health();
     if (!h.inputOk) return `error: ${h.inputWhy ?? 'input is unavailable'}\n${INPUT_HELP}`;
@@ -404,11 +600,15 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     const before = await d.windows(0);
     const app = before.find((w) => w.key === key)?.app ?? '';
     if (!before.some((w) => w.key === key)) return `error: window ${key} is not open any more (closed, or it was a dialog that finished). Nothing was sent. Windows now, front first:\n${before.slice(0, 10).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n')}`;
+    // A window that is not on screen (behind others, minimised) may ignore even its own controls
+    // (Chromium does not act on a hidden window's tab buttons): bring it up first, as a person would.
+    let raised = false;
+    if (before.find((w) => w.key === key)?.onScreen === false) raised = !(await d.front(target.pid, target.window_id));
     if (a.action === 'type') {
       // Focus the control first (its own focus action, else a click on its pixel), then select its
       // text to type over it.
       const cap0 = captures.get(key);
-      const at = a.element_token ? { element_token: String(a.element_token) } : a.x != null && a.y != null ? { x: Number(a.x), y: Number(a.y), ...(cap0 ? { capture_id: cap0.id } : {}) } : undefined;
+      const at = a.element_token ? { element_token: String(a.element_token) } : a.x != null && a.y != null ? { x: Number(a.x), y: Number(a.y), ...(a.zoomed ? { from_zoom: true } : cap0 ? { capture_id: cap0.id } : {}) } : undefined;
       if (at) {
         const { r: f } = await deliver(d, app, 'click', { ...target, ...at }, 15_000);
         if (f.error) return `error: could not focus the field to type into: ${f.error}\nNothing was typed. Click the field (by its pixel) first, then type without element_token.\n\n${await view(d, target)}`;
@@ -436,7 +636,14 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
       if (e.error) r = { ...r, text: `${r.text}\n(Return was not pressed: ${e.error})` };
     }
     const cap = captures.get(key);
-    const mark = a.x != null && a.y != null && cap ? [{ x: Number(a.x), y: Number(a.y) }] : undefined;
+    // The ring goes where the pointer landed, in the new screenshot's pixels (a zoomed click lands
+    // where the driver mapped it: its window point, scaled to the screenshot).
+    const win = before.find((w) => w.key === key);
+    const wp = r.text.match(/window_point=\((-?[\d.]+), (-?[\d.]+)\)/);
+    const mark = a.x == null || a.y == null || !cap ? undefined
+      : !a.zoomed ? [{ x: Number(a.x), y: Number(a.y) }]
+      : wp && win?.w ? [{ x: (Number(wp[1]) * cap.w) / win.w, y: (Number(wp[2]) * cap.w) / win.w }] : undefined;
+    const was = looks.get(key);
     // The driver says when nothing was sent ("effect": "refused"); anything else may have landed.
     if (r.error || /"effect":\s*"refused"/.test(r.text)) {
       const why = r.text.match(/"detail":\s*"([^"]+)"/)?.[1] ?? r.error ?? 'refused';
@@ -451,19 +658,49 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     }
     await sleep(a.action === 'type' && !a.enter && !pasted ? 150 : 450);
     const said = r.text.split('\n').filter((l) => l.trim() && !/^Next:/.test(l)).slice(0, 2).join(' ').slice(0, 300);
-    const how = `Sent ${a.action}${pasted ? ' (pasted through the clipboard: the keyboard layout has no key for some of the text; the clipboard was put back)' : fg ? ' (in the foreground: the window was brought to the front first)' : ''}. ${pasted ? '' : said}`;
+    const how = `${raised ? '(The window was hidden, so it was brought to the front first.) ' : ''}Sent ${a.action}${pasted ? ' (pasted through the clipboard: the keyboard layout has no key for some of the text; the clipboard was put back)' : fg ? ' (in the foreground: the window was brought to the front first)' : ''}. ${pasted ? '' : said}`;
     // A menu, popup or dialog the action opened is a window of its own: show that instead.
     const popup = r.structured?.popup?.window_id ?? r.structured?.popup_window_id;
     const after = await d.windows(0);
-    const opened = popup ? { key: `${target.pid}:${popup}`, pid: target.pid, id: Number(popup), title: '' } : after.find((w) => !before.some((b) => b.key === w.key) && (w.pid === target.pid || (w === after[0] && /portal|dialog|polkit/i.test(w.app))));
+    const pop = popup ? d.adopt(target.pid, Number(popup)) : 0;
+    const opened = popup ? { key: `${target.pid}:${pop}`, pid: target.pid, id: pop, title: '' } : after.find((w) => !before.some((b) => b.key === w.key) && (w.pid === target.pid || (w === after[0] && /portal|dialog|polkit/i.test(w.app))));
     if (opened) return `${how}\nIt opened window ${opened.key}${opened.title ? ` "${opened.title}"` : ''} (a menu, popup or dialog); it is shown below. Act on it with window "${opened.key}".\n\n${await view(d, { pid: opened.pid, window_id: opened.id })}`;
     if (!after.some((w) => w.key === key)) return `${how}\nWindow ${key} closed. Windows now, front first:\n${after.slice(0, 10).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n')}`;
-    return `${how}\nThe window now (check that it did what you meant):\n\n${await view(d, target, { mark })}`;
+    const shown = await view(d, target, { mark });
+    let change = changed(was, key);
+    // Pixel clicks that change nothing: say so, and after two, stop the guessing.
+    const pixel = a.action === 'click' && !a.element_token;
+    const n = pixel && change.startsWith('Nothing changed') ? (misses.get(key) ?? 0) + 1 : 0;
+    misses.set(key, n);
+    if (n >= 2) change += ` That is ${n} pixel clicks in a row with no effect: stop guessing pixels. Use a keyboard shortcut for this if there is one, else the control's element_token, else zoom on the target (op zoom) and click with zoomed: true.`;
+    return `${how}${change ? `\n${change}` : ''}\nThe window now (check that it did what you meant):\n\n${shown}`;
   }
-  return 'error: op must be status, windows, look, act, screen or open.';
+  return 'error: op must be status, windows, look, zoom, act, screen or open.';
 }
 
 /** True for a desktop call that sends input (only one of those runs per model reply). */
 export function isDesktopAct(args: string) {
   try { return JSON.parse(args || '{}').op === 'act'; } catch { return false; }
+}
+
+/**
+ * A fetch the site turned away (bot walls, captchas, pages that are empty without JavaScript):
+ * the hint that the user's own browser, on the desktop, can open it. Undefined for anything else.
+ */
+export function blockedSiteHint(tool: string, args: Record<string, any>, result: string): { host: string; text: string } | undefined {
+  let url = '';
+  if (tool === 'fetch_url') url = String(args.url ?? '');
+  else if (tool === 'run_command' && /\b(curl|wget|http|xh)\b/.test(String(args.command ?? ''))) url = String(args.command).match(/https?:\/\/[^\s'"\\)]+/)?.[0] ?? '';
+  if (!url) return undefined;
+  const head = result.slice(0, 4000);
+  const wall = /^(error: )?HTTP (401|403|405|406|429|451|503)\b/m.test(head)
+    || /\b(Access Denied|Attention Required|Just a moment\.\.\.|cf-chl|captcha|are you a robot|verify you are human|bot detection|unusual traffic|Request unsuccessful\. Incapsula|Pardon Our Interruption|enable JavaScript( and cookies)? to continue|requires JavaScript)\b/i.test(head)
+    || (tool === 'run_command' && /\b(HTTP\/[\d.]+ (403|429)|< HTTP\/[\d.]+ 403)\b/.test(head));
+  if (!wall) return undefined;
+  let host = '';
+  try { host = new URL(url).hostname; } catch { return undefined; }
+  return {
+    host,
+    text: `\n\n[${host} turns automated fetches away; retrying with other headers or mirrors rarely helps. The user's own browser on this desktop can open it: desktop op open with url ${url} (or a tab in the browser already open), then look and read the page, filling in any form fields it needs. Do that instead of asking the user to look it up.]`,
+  };
 }

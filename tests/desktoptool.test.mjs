@@ -91,6 +91,23 @@ assert.ok(shown.includes('[screenshot]') && !shown.includes('⟦image:'), 'the U
 assert.equal(calls().filter((c) => c.name === 'hotkey').length, 1); checks++;
 assert.equal(calls().filter((c) => c.name === 'type_text').length, 0); checks++;
 
+// The prompt: keys before clicks, and when the desktop beats a fetch.
+assert.match(r.reqs[0].messages[0].content, /Keys first: before every click[\s\S]*close tab ctrl\+w/); checks++;
+assert.match(r.reqs[0].messages[0].content, /When to use the desktop[\s\S]*never ask the user to look something up or paste it back/); checks++;
+
+// A site that turns a fetch away: the result says to open it in the user's browser, once per host.
+// (A finished run does not hold the desktop: this run acts too.)
+r = await run('price it on kbb', [
+  [C(0, 'f', 'run_command', { command: "echo curl https://www.kbb.com/subaru/; printf 'HTTP/2 403\\nAccess Denied\\n'" }), chunk({}, 'tool_calls')],
+  [C(0, 'g', 'run_command', { command: "echo curl https://www.kbb.com/subaru/; printf 'HTTP/2 403\\nAccess Denied\\n'; echo again" }), chunk({}, 'tool_calls')],
+  [C(0, 'h', 'desktop', { op: 'act', window: '102:13', action: 'hotkey', keys: ['ctrl', 't'] }), chunk({}, 'tool_calls')],
+  [chunk({ content: 'done' }), chunk({}, 'stop')],
+]);
+const tool = (id) => r.reqs.at(-1).messages.find((m) => m.role === 'tool' && m.tool_call_id === id)?.content ?? '';
+assert.match(tool('f'), /www\.kbb\.com turns automated fetches away[\s\S]*desktop op open with url https:\/\/www\.kbb\.com\/subaru\//); checks++;
+assert.doesNotMatch(tool('g'), /turns automated fetches away/, 'said once per host'); checks++;
+assert.match(tool('h'), /^Sent hotkey/); checks++;
+
 clearInterval(ticker);
 console.log(`desktoptool: ${checks} checks passed`);
 process.exit(0);

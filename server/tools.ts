@@ -99,14 +99,15 @@ export const ORCHESTRATOR_TOOLS = [
 ];
 
 /** This machine's desktop, through the node's Cua Driver session (offered only when node.json has a desktop block). */
-export const DESKTOP_TOOL = fn('desktop', "See and use this machine's real application windows, the way a person does: look at a window (you get its screenshot and its controls), act once (click, type, key, hotkey, scroll, drag), and every act returns the window as it is afterwards, so check it did what you meant before the next one. Prefer element_token from the latest look; otherwise x/y pixels in the latest screenshot of that window. open starts an app or opens a URL. status says what works; if it or act says input is unavailable, stop and tell the user; never work around it.", {
-  op: { type: 'string', enum: ['status', 'windows', 'look', 'act', 'screen', 'open'], description: 'windows lists windows; look shows one (screenshot + controls); act sends one input and shows the result; screen shows the whole display; open launches app or url' },
+export const DESKTOP_TOOL = fn('desktop', "See and use this machine's real application windows, the way a person does: look at a window (you get its screenshot and its controls), act once (click, type, key, hotkey, scroll, drag), and every act returns the window as it is afterwards, so check it did what you meant before the next one. Keys first: when a keyboard shortcut does the step (close a tab ctrl+w, address bar ctrl+l, save ctrl+s), use hotkey, not a click. To click, prefer element_token from the latest look; else x/y pixels in the latest screenshot of that window; for a small target (a tab's ×, an icon) zoom on it first and click with zoomed: true. open starts an app or opens a URL. status says what works; if it or act says input is unavailable, stop and tell the user; never work around it.", {
+  op: { type: 'string', enum: ['status', 'windows', 'look', 'zoom', 'act', 'screen', 'open'], description: 'windows lists windows; look shows one (screenshot + controls); zoom magnifies a region of its latest screenshot (x, y to to_x, to_y) for aiming; act sends one input and shows the result; screen shows the whole display; open launches app or url' },
   window: str('"pid:window_id" from op windows (look, act)'),
   query: str('look: only controls matching this text'),
   action: { type: 'string', enum: ['click', 'type', 'key', 'hotkey', 'scroll', 'drag'], description: 'act only' },
   element_token: str('act: a control from the latest look, "<snapshot>:<row>" (preferred over x/y)'),
-  x: int('act: x pixel in the latest screenshot of the window'), y: int('act: y pixel in it'),
-  to_x: int('act drag: end x'), to_y: int('act drag: end y'),
+  x: int('act: x pixel in the latest screenshot of the window (or in the zoom picture with zoomed); zoom: left of the region'), y: int('act: y pixel in it; zoom: top of the region'),
+  to_x: int('act drag: end x; zoom: right of the region'), to_y: int('act drag: end y; zoom: bottom of the region'),
+  zoomed: { type: 'boolean', description: 'act click/type: x/y are pixels in the latest zoom picture of this window' },
   button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'act click: default left' },
   count: int('act click: 2 for a double click, 3 to select a paragraph'),
   text: str('act type: the text (clicks element_token or x/y first when given)'),
