@@ -107,6 +107,10 @@ process.env.FAKE_CUA_REFUSE = 'background';
 desk.setNodeDesktop(new Desktop({}, driver));
 assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'type', text: 'hi' }), /^Sent type \(in the foreground/); checks++;
 assert.deepEqual(calls().filter((c) => c.name === 'type_text').slice(-2).map((c) => c.a.delivery_mode ?? 'background'), ['background', 'foreground']); checks++;
+// Learned: the next typing in that app goes to the foreground directly, without a refused try.
+const typedBefore = calls().filter((c) => c.name === 'type_text').length;
+assert.match(await desk.desktopTool({ op: 'act', window: '100:11', action: 'type', text: 'again' }), /^Sent type \(in the foreground/); checks++;
+assert.deepEqual(calls().filter((c) => c.name === 'type_text').slice(typedBefore).map((c) => c.a.delivery_mode ?? 'background'), ['foreground']); checks++;
 // An element click KWin cannot do: told to click the pixel, not that input is broken.
 delete process.env.FAKE_CUA_REFUSE; process.env.FAKE_CUA_NOPTR = '1';
 desk.setNodeDesktop(new Desktop({}, driver));

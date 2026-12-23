@@ -2,7 +2,7 @@
  * Pictures in tool results (window screenshots from the desktop tool). Results stay strings
  * everywhere (history, checkpoints, compaction, the UI): a picture is a short marker in the text,
  * and the picture itself is held here, in memory. Only when a request goes to an engine are
- * markers turned into image parts, and only for the most recent few pictures: older ones (and any
+ * markers turned into image parts, and only for the most recent few views: older ones (and any
  * from before a restart) become a line of text, so the context does not fill with stale screens.
  */
 import type { Turn } from './types.ts';
@@ -11,7 +11,8 @@ const MARK = /⟦image:([a-z0-9]+)⟧/g;
 /** A window's controls in a desktop view: only the newest few views keep them on the wire. */
 const TREE = /⟦tree⟧([\s\S]*?)⟦\/tree⟧/g;
 export const treeSection = (s: string) => `⟦tree⟧${s}⟦/tree⟧`;
-const KEEP = 48;
+/** Pictures held (about 0.4 MB each at the desktop's size): enough for every run's recent views. */
+const KEEP = 120;
 const store = new Map<string, { mime: string; data: string }>();
 let seq = 0;
 
@@ -29,40 +30,44 @@ export const hasImages = (s: string) => s.includes('⟦image:');
 export const withoutImages = (s: string, said = '[screenshot]') => s.replace(MARK, said).replace(TREE, '$1');
 
 /**
- * Messages for the wire: the newest `recent` pictures in tool results become image parts of
- * those results (OpenAI content parts); the rest become text. `vision` false: all become text.
- * Messages without markers are passed through as they are (the same objects).
+ * Messages for the wire: tool results with pictures or controls are "views". The newest views keep
+ * their pictures (as OpenAI image parts) and controls; older ones carry a line of text instead.
+ *
+ * Where "older" starts moves only every `batch` views, keeping at least `keep`: between moves each
+ * request is the previous one with the new steps appended, which is what an engine's prompt cache
+ * can reuse. (Some engines can only resume from the end of the previous request: changing any
+ * earlier message, as moving the line on every step did, has them read the whole conversation
+ * again, seconds per step.) Pictures are also costly to keep, every request, so the line does move.
+ * `vision` false: every picture is text. Messages without markers pass through as they are.
  */
-export function wireImages<T extends Turn | Record<string, any>>(messages: T[], vision: boolean, recent = 2): T[] {
-  if (!messages.some((m) => typeof m.content === 'string' && (hasImages(m.content) || m.content.includes('⟦tree⟧')))) return messages;
-  let left = vision ? recent : 0;
-  let trees = recent;
+export function wireImages<T extends Turn | Record<string, any>>(messages: T[], vision: boolean, keep = 2, batch = 3): T[] {
+  const isView = (m: any) => typeof m.content === 'string' && (hasImages(m.content) || m.content.includes('⟦tree⟧'));
+  const views = messages.flatMap((m, i) => (isView(m) ? [i] : []));
+  if (!views.length) return messages;
+  const n = views.length;
+  const from = n <= keep ? 0 : Math.floor((n - keep) / batch) * batch;
+  const fresh = new Set(views.slice(from));
   const out = messages.slice();
-  for (let i = out.length - 1; i >= 0; i--) {
-    if (typeof (out[i] as any).content === 'string' && (out[i] as any).content.includes('⟦tree⟧')) {
-      const keep = trees-- > 0;
-      out[i] = { ...(out[i] as any), content: (out[i] as any).content.replace(TREE, (_: string, body: string) => keep ? body : '(controls from this earlier view omitted: they are out of date)') };
-    }
+  for (const i of views) {
     const m = out[i] as any;
-    if (typeof m.content !== 'string' || !hasImages(m.content)) continue;
+    const recent = fresh.has(i);
+    let content: string = m.content.replace(TREE, (_: string, body: string) => (recent ? body : '(controls from this earlier view omitted: they are out of date)'));
+    if (!hasImages(content)) { out[i] = { ...m, content } as T; continue; }
     const parts: any[] = [];
     let last = 0;
-    for (const hit of m.content.matchAll(MARK)) {
-      const before = m.content.slice(last, hit.index);
+    for (const hit of content.matchAll(MARK)) {
+      const before = content.slice(last, hit.index);
       if (before.trim()) parts.push({ type: 'text', text: before });
       last = hit.index! + hit[0].length;
       const img = store.get(hit[1]);
-      if (img && left > 0 && m.role === 'tool') {
-        left--;
-        parts.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.data}` } });
-      } else {
-        parts.push({ type: 'text', text: !vision ? '[screenshot not shown: this engine takes text only]' : img ? '[earlier screenshot, no longer shown]' : '[screenshot from before a restart, no longer available]' });
-      }
+      if (img && vision && recent && m.role === 'tool') parts.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.data}` } });
+      // An earlier view's line must not depend on whether its picture is still held (pictures leave
+      // the store as new ones come): that would change an old message, and the cache with it.
+      else parts.push({ type: 'text', text: !vision ? '[screenshot not shown: this engine takes text only]' : !recent ? '[earlier screenshot, no longer shown]' : '[screenshot no longer available]' });
     }
-    const tail = m.content.slice(last);
+    const tail = content.slice(last);
     if (tail.trim()) parts.push({ type: 'text', text: tail });
-    const pictures = parts.some((p) => p.type === 'image_url');
-    out[i] = { ...m, content: pictures ? parts : parts.map((p) => p.text).join('\n') } as T;
+    out[i] = { ...m, content: parts.some((p) => p.type === 'image_url') ? parts : parts.map((p) => p.text).join('\n') } as T;
   }
   return out;
 }

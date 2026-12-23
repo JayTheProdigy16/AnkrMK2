@@ -75,6 +75,8 @@ const TURN_MAX_TOKENS = 16_384;
  */
 const PLAN_THINKING_BUDGET = 4096;
 const CUT_THINKING_BUDGET = 2048;
+/** The reasoning_effort nearest a thinking budget, for engines that take an effort instead. */
+const effortFor = (budget: number): 'low' | 'medium' | 'high' => (budget <= 1024 ? 'low' : budget <= 2048 ? 'medium' : 'high');
 /** Orchestrator steps in a row with no dispatch and no answer before it is told to dispatch; at most this many times per run. */
 const DISPATCH_NUDGE_AT = 3;
 const DISPATCH_NUDGES_MAX = 2;
@@ -2626,7 +2628,10 @@ ${await this.memory.read()}`;
           // is decided from the screen just returned, so it needs little deliberation, and speed is
           // what makes it usable. Engines with reasoning_effort think less on those steps.
           const driving = !off && !thinkLess && run.lastCall?.key.split('\0')[0] === 'desktop';
-          for await (const d of engine.chat({ messages: req, tools: offer, maxTokens: reservation.max, ...(off ? { thinking: 'off' as const } : {}), ...(budget ? { thinkingBudget: budget } : {}), ...(driving ? { effort: this.perf.desktopEffort ?? 'low' } : {}) }, signal)) {
+          // Engines that take reasoning_effort instead of a token budget (basalt, OpenAI-style) get
+          // the effort nearest the budget, so the same steps think less there too.
+          const effort = driving ? this.perf.desktopEffort ?? 'low' : !capable && budget ? effortFor(budget) : undefined;
+          for await (const d of engine.chat({ messages: req, tools: offer, maxTokens: reservation.max, ...(off ? { thinking: 'off' as const } : {}), ...(budget ? { thinkingBudget: budget } : {}), ...(effort ? { effort } : {}) }, signal)) {
             this.scheduler.addTokens(slot.job.id, 1);
             if (d.text || d.reasoning || d.tool) { tick(); rec.chunks++; rec.first ||= Date.now(); }
             if (d.reasoning) { rec.reasoning += d.reasoning.length; if (replay) out.reasoning = (out.reasoning ?? '') + d.reasoning; }

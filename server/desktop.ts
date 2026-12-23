@@ -268,12 +268,32 @@ const parseWindow = (w: unknown) => {
   return m ? { pid: Number(m[1]), window_id: Number(m[2]) } : undefined;
 };
 
+/** Screenshot size for the model: big enough to read a window's text and aim at its controls; each
+ *  picture kept on the wire costs every request time in proportion to its size (about 0.35 s at 960,
+ *  1.1 s at 1440, measured on a vision model), so not bigger. */
+const VIEW_PX = 960;
+
 /** Each window's latest screenshot, so x/y read off it reach exactly that point (the driver's capture_id). */
 const captures = new Map<string, { id: string; w: number; h: number }>();
 
 /** The driver could not deliver this in the background; foreground delivery (activate, then input) can. */
 const needsForeground = (r: { text: string; error?: string }) =>
   /delivery_mode:\s*"?foreground|Background delivery is not available|background_unavailable/i.test(`${r.error ?? ''}\n${r.text}`);
+
+/** Kinds of input (per app) the driver took only in the foreground: those go there directly after
+ *  the first refusal, instead of a refused background try on every step. */
+const foregroundOnly = new Set<string>();
+
+/** Send one input call: in the background where that works, else in the foreground. */
+async function deliver(d: Desktop, app: string, name: string, args: Record<string, unknown>, timeout: number): Promise<{ r: Awaited<ReturnType<Desktop['call']>>; fg: boolean }> {
+  const kind = `${app}\0${name}\0${args.element_token ? 'element' : args.x != null || args.from_x != null ? 'pixel' : 'focused'}`;
+  if (!foregroundOnly.has(kind)) {
+    const r = await d.call(name, args, timeout);
+    if (!needsForeground(r)) return { r, fg: false };
+    foregroundOnly.add(kind);
+  }
+  return { r: await d.call(name, { ...args, delivery_mode: 'foreground' }, timeout), fg: true };
+}
 
 /**
  * A window as the model sees it: its screenshot (a picture in the result) and its controls (an
@@ -282,7 +302,7 @@ const needsForeground = (r: { text: string; error?: string }) =>
 async function view(d: Desktop, target: { pid: number; window_id: number }, opts: { query?: string; tree?: boolean; mark?: { x: number; y: number }[] } = {}): Promise<string> {
   const tree = opts.tree !== false;
   const r = await d.call('get_window_state', {
-    ...target, include_screenshot: true, include_accessibility_tree: tree, max_image_dimension: 1280,
+    ...target, include_screenshot: true, include_accessibility_tree: tree, max_image_dimension: VIEW_PX,
     ...(tree ? { max_elements: 250 } : {}), ...(opts.query ? { query: opts.query } : {}),
   }, 20_000);
   if (r.error) return `error: ${r.error}`;
@@ -382,6 +402,7 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     const call = actCall(a, target, key);
     if (typeof call === 'string') return call;
     const before = await d.windows(0);
+    const app = before.find((w) => w.key === key)?.app ?? '';
     if (!before.some((w) => w.key === key)) return `error: window ${key} is not open any more (closed, or it was a dialog that finished). Nothing was sent. Windows now, front first:\n${before.slice(0, 10).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n')}`;
     if (a.action === 'type') {
       // Focus the control first (its own focus action, else a click on its pixel), then select its
@@ -389,19 +410,16 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
       const cap0 = captures.get(key);
       const at = a.element_token ? { element_token: String(a.element_token) } : a.x != null && a.y != null ? { x: Number(a.x), y: Number(a.y), ...(cap0 ? { capture_id: cap0.id } : {}) } : undefined;
       if (at) {
-        let f = await d.call('click', { ...target, ...at }, 15_000);
-        if (needsForeground(f)) f = await d.call('click', { ...target, ...at, delivery_mode: 'foreground' }, 15_000);
+        const { r: f } = await deliver(d, app, 'click', { ...target, ...at }, 15_000);
         if (f.error) return `error: could not focus the field to type into: ${f.error}\nNothing was typed. Click the field (by its pixel) first, then type without element_token.\n\n${await view(d, target)}`;
       }
       if (a.replace) await d.call('hotkey', { ...target, keys: ['ctrl', 'a'], delivery_mode: 'foreground' }, 15_000);
     }
-    let r = await d.call(call[0], call[1], 25_000);
-    let fg = false, pasted = false;
-    if (needsForeground(r)) { fg = true; r = await d.call(call[0], { ...call[1], delivery_mode: 'foreground' }, 25_000); }
+    let { r, fg } = await deliver(d, app, call[0], call[1], 25_000);
+    let pasted = false;
     // Characters the keyboard layout has no key for (dashes, accents, emoji): paste them instead,
     // and put back what was on the clipboard.
     if (a.action === 'type' && /has no key for|has no keysym|cannot be typed/i.test(`${r.error ?? ''}${r.text}`)) {
-      const app = before.find((w) => w.key === key)?.app ?? '';
       const old = await d.call('clipboard_read', { include_text: true }, 5_000);
       const oldText: string | undefined = typeof old.structured?.text === 'string' ? old.structured.text : undefined;
       const w = await d.call('clipboard_write', { text: String(a.text) }, 5_000);
