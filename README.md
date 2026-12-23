@@ -1,10 +1,29 @@
-# Ankr
+# AnkrMK2
 
-Local-first, multi-pane workspace for AI agents.
+Local-first, multi-pane workspace for AI agents, with an Agentic Mode that can take over the desktop.
 
-```
+```sh
+git clone https://gitea.prodigy16.com/JayTheProdigy16/AnkrMK2.git
+cd AnkrMK2
+npm install
 npm run dev     # UI on http://127.0.0.1:5173 + a local node (ankrd) on 127.0.0.1:7420
 ```
+
+### Why "MK2"
+
+AnkrMK2 ("Mark 2") is the second generation of Ankr. The node, agents, tools and data folder are
+Ankr's. The program is still `ankr`/`ankrd`, and it keeps your data in the same `~/ankr` folder.
+What's new is the computer around the chat:
+
+- **Agentic Mode.** A full-screen view where the conversation has the screen and the agent's work
+  plays out on a stage beside it (the layout is inspired by Veda). On KDE Plasma it is the desktop's
+  own mode: Super+A from any app.
+- **A `desktop` tool.** Agents see and drive your real windows through Cua Driver. They use keyboard
+  shortcuts before clicks and keep stable window ids. They can zoom in on small targets, and each
+  action reports what it changed. Sites that turn automated fetches away are opened in your browser
+  instead.
+
+See [Two modes: Desktop and Agentic](#two-modes-desktop-and-agentic) for the details.
 
 ## Prerequisites
 
@@ -13,11 +32,18 @@ npm run dev     # UI on http://127.0.0.1:5173 + a local node (ankrd) on 127.0.0.
   needs the >= 24 toolchain.
 - npm (ships with Node). No other runtime is required to install or run.
 - Optional, only for the features that use them: an inference engine
-  (llama.cpp, Strata, NInfer, or any OpenAI-compatible server) reachable from
+  (llama.cpp, Strata, NInfer, Basalt, or any OpenAI-compatible server) reachable from
   the node; Bubblewrap (`bwrap`) for sandboxed `run_command`; ripgrep for
   `search_code`/`find_symbol`; `nvidia-smi` for NVIDIA GPU reporting; and
   Claude Code / Codex binaries for the external coding workers. Ankr runs and
   queues messages with no engine up — it does not ship a mock backend.
+- Only for Agentic Mode on the desktop itself: KDE Plasma 6 on Wayland,
+  [Cua Driver](https://github.com/trycua/cua), and Nix to build Cua's KWin helper
+  (`desktop/kwin-helper/install.sh`). The desktop app's launcher (`desktop/ankr`) uses
+  Electron from nixpkgs, or any `electron` on PATH. Everything else runs on any Linux.
+
+Environment variables are all optional; [`.env.example`](.env.example) lists each one with its
+default. Most settings live in `node.json` instead (see [Node config reference](#node-config-reference)).
 
 ## Install, develop, and build
 
@@ -300,7 +326,7 @@ Ask in plain words, and the orchestrator sets it up with its `schedule` tool:
 - *"Every morning at 8, check server1 for failed services and pending updates"*: a repeating job (cron, local time).
 - *"Every 30 minutes, check that gpubox is still serving the model; only tell me if it isn't"*: notifies only on problems.
 - *"Remind me Friday at 5 to rotate the VPN key"*: a one-off.
-- *"Keep an eye on disk space on Server1"*: a **heartbeat** check, with no fixed time.
+- *"Keep an eye on disk space on server1"*: a **heartbeat** check, with no fixed time.
 
 Each run is a normal orchestrator run (subagents, SSH, memory) in the job's **own chat**, at background
 priority so your own work goes first. Runs are automated: the agent can't ask you questions mid-run, so
@@ -423,6 +449,7 @@ Tool calls go to engines natively (OpenAI `tools`). For a server without a tool-
 |---|---|---|
 | Strata | `/health` → `service: "strata"` | `/v1/status` (needs the key: `strata connect --show-key`) |
 | NInfer | `/v1/load` → `object: "ninfer.load"` | `/v1/load`: lanes, waiting requests, KV pages |
+| Basalt | `/health` → `service: "basalt"` | `/metrics` (engine, live state, slots, rates, hardware), `/slots` prefill progress; `/api/state/stream` for live updates |
 | llama.cpp | `/props` → `build_info` | `/props` total slots, `/slots` busy |
 
 ## Running a node on another machine
@@ -436,6 +463,39 @@ Tool calls go to engines natively (OpenAI `tools`). For a server without a tool-
 
    When it listens beyond localhost, it creates an access token and stores it in that machine's `~/ankr/node.json` (mode 600).
 3. In the UI, open **Resources** (`Alt+R`), then **Add node**, and enter the URL and token.
+
+## Node config reference
+
+`~/ankr/node.json` (or `$ANKR_CONFIG`) is created on first start. Every key is optional. Engines,
+policy, routing, thinking, notifications and SSH hosts apply within seconds of saving; other keys
+apply when the node restarts. `ANKR_HOST`, `ANKR_PORT` and `ANKR_TOKEN` override `host`, `port` and
+`token`.
+
+| Key | Default | What |
+|---|---|---|
+| `name` | the hostname | The node's name in the UI. |
+| `host`, `port` | `127.0.0.1`, `7420` | Where the node listens. Any address other than loopback needs `token`, which is generated if missing. |
+| `token` | unset | Bearer token for the API and WebSocket. |
+| `allowOrigins` | `["http://127.0.0.1:5173", "http://localhost:5173"]` | Browser origins allowed to call a node without a token. |
+| `engines` | `[]` | Engines listed by hand: `id`, `url`, and optionally `kind` (`auto`, `llamacpp`, `strata`, `ninfer`, `basalt`, `openai`), `label`, `apiKey` or `apiKeyEnv`, `maxConcurrency`, `roles` (`interactive`, `subagent`, `background`), `toolMode` (`native` or `prompt`), `vision`, `firstChunkTimeoutS` (900), `idleTimeoutS` (120), `stream` (Basalt, `true`). See [Engines](#engines). |
+| `scanPorts` | 8080–8090, 8000–8010, 1234, 5000, 5001, 11434, 30000 | Local ports probed for engines that are not listed. |
+| `routing` | any engine | `pilot`, `capable` and `light` engine pools, `subagents` (`choose`), `fallback` (`true`), `spread` (`light`, `all` or `off`). See [Routing](#routing-which-engine-does-what). |
+| `policy` | see right | `maxActive` 8, `maxSubagents` 6, `interactiveReserve` 1, `yieldToForeign` true, `gpuBusyPct` 70, `ramFloorPct` 10, `cpuBusyPct` 90, `diskWarnPct` 90. These control when background work waits. |
+| `thinking` | all `on` | `orchestrator`, `subagent` and `reviewer` thinking: `on` or `off`. |
+| `delegation` | `adaptive` | `adaptive`, `prefer` or `strict` (see [Execution settings](#execution-settings)). |
+| `performance` | see right | `maxWorkers` 8; optional budgets `maxTurns`, `maxOutputTokens`, `maxUncachedTokens`; `loopGuard`, `adaptiveScheduling`, `journal` (on unless `false`); `adaptiveReasoning`, `deferredTools`, `teams`, `offline`, `unattended` (off unless `true`); `teamPresets`, `profiles`; `desktopEffort` (`low`). |
+| `sandbox` | `workspace` | `workspace`: Bubblewrap confines commands to the workspace. `off`: commands run as you, with your home folder and `sudo`. |
+| `commandNetwork` | `false` | Network access for `run_command` (it can then also reach this machine and your LAN). |
+| `workspaceRoot` | `~/ankr/workspaces` | Where workspace folders live. |
+| `searxng`, `search` | built-in engines | The SearXNG address(es) and the built-in metasearch (details under [Execution settings](#execution-settings)): `search.engines`, `search.searxng`, `search.timeoutS` (6), `search.cacheMin` (10). |
+| `memory` | all on | `dream` (true), `dreamIntervalH` (2), `archive` (true). |
+| `heartbeatMin` | `30` | Minutes between heartbeat checks; `0` turns it off. |
+| `notify` | `desktop: "auto"` | `ntfy` (a topic URL, or `{ url, token }`), `webhook`, `desktop` (`auto`, `true`, `false`). |
+| `hooks` | none | `runEnd` and `toolDone` shell commands, given `ANKR_*` variables. |
+| `triggers` | generated | `token` for `POST /api/trigger`. |
+| `ssh` | none | `hosts`: alias → `"user@host:port"` or `{ host, user, port, identityFile, note }`. See [SSH](#ssh). |
+| `workers` | offered when signed in | `claude` and `codex`: `enabled`, `bin`, `model`, `maxTurns`, `timeoutMin` (60), `maxConcurrent` (3), `args`. |
+| `desktop` | off | Turns on real windows and the desktop tool: `driver` (path to `cua-driver`; else `$ANKR_CUA_DRIVER` or PATH), `wayland` (true under Wayland), `hideApps` (apps left off the shelf), `remote` (`false`: only UIs on this machine see the desktop). |
 
 ## Keys
 
@@ -463,3 +523,49 @@ node scripts/performance-report.mjs evals/ankr-smoke-*
 ```
 
 Each run saves a manifest, request timings, scores and per-task summaries under `evals/`. The report separates grader and harness errors from scored attempts. Additional suites `eight`, `quick` and `floor` require the benchmark checkout at `../bench` or `ANKR_BENCH`. They default to three trials with one job and a ten-minute limit per task. Detailed trial files for those suites stay under the benchmark checkout's `results/` folder.
+
+## Troubleshooting
+
+- **Messages wait with "no engine running".** No engine is up or found. Open **Resources** (`Alt+R`)
+  to see what the node found. An engine on a port outside `scanPorts`, or on another machine, has to
+  be listed under `engines` in `node.json`. A queued message starts once an engine comes up.
+- **"origin … not allowed".** The UI is served from an address the node doesn't know. Add it to
+  `allowOrigins` in `node.json`, or give the node a `token` and enter it under **Add node**.
+- **A node on another machine doesn't connect.** A node that listens beyond localhost needs its token.
+  Look for `token` in that machine's `~/ankr/node.json`. Its port (7420) must also be reachable
+  through the firewall.
+- **`run_command` says the workspace sandbox is unavailable.** Install Bubblewrap, or point
+  `ANKR_BWRAP` at it. `"sandbox": "off"` runs commands without it, as you.
+- **`web_search` returns nothing.** The engines may be rate-limiting this address. `ankr_info` shows
+  each one's state, and `node scripts/websearch-smoke.mjs` tests them live. A local SearXNG
+  (`searxng` in `node.json`) is a steady fallback.
+- **Long prompts time out.** Raise `firstChunkTimeoutS` (default 900) or `idleTimeoutS` (default 120)
+  on that engine in `node.json`.
+- **Super+A does nothing.** Plasma binds Meta+A to *Walk through activities*. Free it with the
+  `busctl` command in [On the desktop itself](#on-the-desktop-itself-kde-plasma-wayland), or bind
+  `desktop/ankr --toggle` to another key. `ANKR_MODE_KEY` changes the key the app asks for.
+- **The desktop tool says input is unavailable.** Cua's KWin helper isn't loaded. Run
+  `desktop/kwin-helper/install.sh`, and run it again after every KWin upgrade. Run
+  `cua-driver kwin-capture on` once for exact window pictures.
+- **Where to look.** The node logs to `~/ankr/ankrd.log` when the desktop app or a self-restart
+  starts it, and to the terminal under `npm run dev`. The model-side history of each chat is in
+  `~/ankr/threads/`.
+
+## Contributing
+
+Issues and pull requests are welcome.
+
+- Run `npm run typecheck` and `npm test` before sending a change. Every suite runs offline, against
+  fake engines and binaries, in temporary folders. Add or extend a suite in `tests/` for the
+  behaviour you change.
+- If you change a prompt, also run `node scripts/eval.mjs <label>` against a real engine and compare
+  it with an earlier run.
+- Keep changes focused: one behaviour per pull request, with the reason in the description.
+- Keep personal details out of code, tests and fixtures. That means host names, addresses, keys,
+  and captures from your own machines. Use placeholders such as `server1` or `192.0.2.10`.
+
+## License
+
+[MIT](LICENSE). Parts are derived from or inspired by other open-source work, each credited where
+it is used: Cua Driver and its KWin helper (MIT, fetched at build time, not vendored); autobot's way of
+starting the driver (MIT); and Veda's Agentic Mode layout (inspiration only, no code copied).
