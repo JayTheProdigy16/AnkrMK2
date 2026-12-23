@@ -5,7 +5,8 @@
  */
 import type { Dispatch } from 'react';
 import { currentState, makePane, uid, wsFolder, type Action, type Pane, type RunRecord, type Question, type State } from './store';
-import { startRun, followRun, follow, stopRun, steerRun, forgetThread, hasNode, memoryCommand, nodeFor, runLog } from './nodes';
+import { speakable, speaker, voiceSettings } from './voice';
+import { startRun, followRun, follow, stopRun, steerRun, isFollowing, forgetThread, hasNode, memoryCommand, nodeFor, runLog } from './nodes';
 import type { Job, JobRun, RunEvent } from '../../server/types';
 import { notifyMemory } from './memoryNotice';
 import { discardMemoryDraft } from './memoryDraft';
@@ -113,12 +114,14 @@ function bind(d: D, pane: Pane, root: boolean, replay = false): RunEventHandler 
     pendingSeen = undefined;
   };
   const later = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; flush(); }); };
+  // The reply being written, for speaking it when the run ends (speakReplies).
+  let said = '';
   const closeMsg = () => {
     flush();
     if (msg) d({ type: 'patchMsg', pane: pane.id, id: msg, patch: { streaming: false } });
     msg = null;
   };
-  const status = (patch: Partial<Pane>) => d({ type: 'patchPane', id: pane.id, patch });
+  const status = (patch: Partial<Pane>) => d({ type: 'patchRun', id: pane.id, runId, patch });
   let handoffStatus = pane.activity?.find(row => row.id === runId)?.result?.status;
   const record = (patch: Partial<RunRecord>, reviewerId?: string) => {
     if (!runId) return;
@@ -137,13 +140,14 @@ function bind(d: D, pane: Pane, root: boolean, replay = false): RunEventHandler 
   return (e, seen, history = false) => {
     cursor = history ? undefined : seen;
     if (e.type === 'token' || e.type === 'reasoning') {
-      if (e.type === 'token') pendText += e.text;
+      if (e.type === 'token') { pendText += e.text; if (!history) said += e.text; }
       else pendReasoning += e.text;
       pendingSeen = seen;
       later();
       return;
     }
     flush();
+    if (e.type === 'tool') said = '';
     switch (e.type) {
       case 'metrics':
         record({ metrics: e.stats }, e.kind === 'reviewer' ? e.runId : undefined);
@@ -286,6 +290,8 @@ function bind(d: D, pane: Pane, root: boolean, replay = false): RunEventHandler 
         // A replayed (reopened) conversation stays open until the user closes it.
         if (replay) { status({ status: 'done', note: 'finished', runId: undefined }); break; }
         status({ status: root ? 'idle' : 'done', note: root ? undefined : 'returned to parent', runId: undefined, runSeen: undefined });
+        if (root) sendAfterRun(d, pane, runId);
+        if (root && !history && voiceSettings().speakReplies && said.trim()) speaker.say(speakable(said));
         if (parent && handoffStatus === 'cancelled') d({ type: 'closePane', id: pane.id, auto: true });
         else if (!root) closeSoon(d, pane.id);
         else tidyTasksSoon(d, pane.id);
@@ -309,6 +315,7 @@ function bind(d: D, pane: Pane, root: boolean, replay = false): RunEventHandler 
         sys(d, pane.id, e.message === 'stopped' ? 'Stopped.' : `Error: ${e.message}`);
         const stopped = e.message === 'stopped';
         status({ status: stopped ? (replay ? 'done' : 'idle') : 'error', note: undefined, runId: undefined, runSeen: undefined });
+        if (root && !replay) sendAfterRun(d, pane, runId);
         if (root) tidyTasksSoon(d, pane.id);
         break;
     }
@@ -348,12 +355,31 @@ function realRun(d: D, pane: Pane, message: string, workspace: string) {
 export async function steer(d: D, pane: Pane, text: string, workspace = 'default') {
   // Accepted: the agent reads it at its next step, and a 'steered' event confirms delivery.
   if (pane.runId && (await steerRun(pane.runId, text))) return;
-  if (pane.parentId) sys(d, pane.id, 'This subagent can no longer take messages: it is finishing or under review.');
-  else run(d, pane, text, workspace);
+  if (pane.parentId) { sys(d, pane.id, 'This subagent can no longer take messages: it is finishing or under review.'); return; }
+  // The run is still going but between the points where it reads messages (starting up, or giving
+  // its answer): a second run in the same chat would race it, so the message waits for it to end.
+  if (pane.runId && isFollowing(pane.runId)) {
+    const q = afterRun.get(pane.runId) ?? { texts: [], workspace };
+    q.texts.push(text);
+    afterRun.set(pane.runId, q);
+    sys(d, pane.id, 'The agent is finishing up: your message goes to it as soon as it is done.');
+    return;
+  }
+  run(d, pane, text, workspace);
 }
 
-export function stop(pane: Pane) {
-  if (pane.runId) stopRun(pane.runId);
+/** Messages typed while a run could not take them (see steer), sent as one message when it ends. */
+const afterRun = new Map<string, { texts: string[]; workspace: string }>();
+function sendAfterRun(d: D, pane: Pane, runId: string | undefined) {
+  const q = runId && afterRun.get(runId);
+  if (!q) return;
+  afterRun.delete(runId);
+  setTimeout(() => run(d, { ...pane, runId: undefined }, q.texts.join('\n\n'), q.workspace), 0);
+}
+
+/** Stop a pane's run. With no connection to its node nothing can be sent, and the pane says so. */
+export function stop(pane: Pane, d?: D) {
+  if (pane.runId && !stopRun(pane.runId) && d) sys(d, pane.id, 'The node is offline, so the stop was not sent. Press Stop again once it reconnects.');
 }
 
 /** Close a pane. Closing a conversation stops its run (the chat itself goes to history). */

@@ -2,6 +2,63 @@
 
 Local-first, multi-pane workspace for AI agents, with an Agentic Mode that can take over the desktop.
 
+**Contents:** [What is Ankr?](#what-is-ankr) · [Quick start](#quick-start) · [Prerequisites](#prerequisites) ·
+[Install, develop, and build](#install-develop-and-build) · [Tests](#tests) · [Repository layout](#repository-layout) ·
+[Architecture](#architecture) · [Sessions and history](#sessions-and-history) ·
+[Two modes: Desktop and Agentic](#two-modes-desktop-and-agentic) · [Voice](#voice-dictation-and-spoken-replies) ·
+[Agents and tools](#agents-and-tools) · [Your data](#your-data-one-folder) · [Engines](#engines) ·
+[Running a node on another machine](#running-a-node-on-another-machine) · [Node config reference](#node-config-reference) ·
+[Keys](#keys) · [Tests in detail](#tests-in-detail) · [Troubleshooting](#troubleshooting) ·
+[Contributing](#contributing) · [License](#license)
+
+## What is Ankr?
+
+Ankr is a workspace where AI agents do real work on your own machines, with your own models. You run
+the models: llama.cpp, Strata, NInfer, Basalt or any OpenAI-compatible server. Ankr gives them a
+place to work: chats in panes, subagents that split a job up, real tools (files, shell, web, SSH),
+and memory that carries over. There is no cloud service and no account. The node runs on your
+computer, keeps your data in one folder, and talks only to the engines and machines you point it at.
+
+**Who it's for:** people who run their own models, a homelab or a GPU box. They want an agent that
+does the work (fixes the code, checks the servers, researches and writes the report) rather than one
+that only chats, and they want to watch and steer what it does.
+
+**How it fits together:**
+
+```
+ browser or desktop app ──one WebSocket per node──▶ ankrd, the node (one per machine with compute)
+                                                     ├─ runs the agents and their tools
+                                                     ├─ schedules every model request ──HTTP──▶ engines
+                                                     └─ keeps ~/ankr: config, chats, memory, workspaces
+```
+
+- **The UI** is React, in a browser or the desktop app. It shows the workspace and can run anywhere,
+  including a laptop.
+- **The node** (`ankrd`) runs the agents next to the compute. It schedules model requests across the
+  engines by priority and stores everything. Its one WebSocket carries live stats and every chat's
+  stream.
+- **Engines** are your inference servers. The node finds them on its machine, or you list them in
+  `node.json`.
+
+**What it can do:**
+
+| | |
+|---|---|
+| Multi-pane work | Chats and workers side by side. The lead hands parts of a job to subagents, each in its own pane, and a reviewer checks each result before it counts (QC). |
+| Real tools | Workspace files, Bash in a Bubblewrap sandbox, web search and fetch, code search, git, long-running processes, and SSH to the machines you list. |
+| The desktop | Agentic Mode takes over the screen. On KDE Plasma the `desktop` tool lets agents see and drive your real windows, keys first. |
+| Voice | Dictation into the composer through a local Whisper server, and replies read aloud. |
+| Scheduled work | Cron jobs, a heartbeat checklist, and a trigger API for cron, CI and alerts. Results reach your phone. |
+| Memory | Long-term memory files, a wiki and skills, kept in a git repo. Dream folds recent chats into it. |
+| Coding workers | Claude Code and Codex as subagents, only when you ask for them by name. |
+| Many nodes | One UI over several machines. Each node runs its own agents next to its own GPUs. |
+
+**First run:** no engine is needed to start. `npm run dev` opens the UI. A message sent while no engine
+is up waits in a queue ("no engine running") and starts as soon as one appears. Start any
+OpenAI-compatible server on a usual port (8080, 8000, 11434, …) and the node finds it within 15 seconds.
+
+## Quick start
+
 ```sh
 git clone https://gitea.prodigy16.com/JayTheProdigy16/AnkrMK2.git
 cd AnkrMK2
@@ -35,8 +92,9 @@ See [Two modes: Desktop and Agentic](#two-modes-desktop-and-agentic) for the det
   (llama.cpp, Strata, NInfer, Basalt, or any OpenAI-compatible server) reachable from
   the node; Bubblewrap (`bwrap`) for sandboxed `run_command`; ripgrep for
   `search_code`/`find_symbol`; `nvidia-smi` for NVIDIA GPU reporting; and
-  Claude Code / Codex binaries for the external coding workers. Ankr runs and
-  queues messages with no engine up — it does not ship a mock backend.
+  Claude Code / Codex binaries for the external coding workers; a whisper.cpp
+  server (`whisper-server`) for dictation. Ankr runs and queues messages with no
+  engine up — it does not ship a mock backend.
 - Only for Agentic Mode on the desktop itself: KDE Plasma 6 on Wayland,
   [Cua Driver](https://github.com/trycua/cua), and Nix to build Cua's KWin helper
   (`desktop/kwin-helper/install.sh`). The desktop app's launcher (`desktop/ankr`) uses
@@ -92,7 +150,7 @@ temporary folders; they never touch your node or `~/ankr`. See also the
 - **UI** (`src/`): a React app that can run anywhere, including a laptop.
 - **Node** (`server/` bundled into `dist-node/ankrd.mjs`): one per machine that has compute. It:
   - lists the CPU, RAM and GPUs (NVIDIA through `nvidia-smi`, AMD through sysfs), including which processes hold GPU memory;
-  - finds and polls inference engines, so far **llama.cpp**, **Strata** and **NInfer** (plus any OpenAI-compatible server);
+  - finds and polls inference engines: **llama.cpp**, **Strata**, **NInfer** and **Basalt** (plus any OpenAI-compatible server);
   - schedules every model request. Priority order is interactive, then subagent, then background. A request only runs when an engine slot is free. Background work waits while RAM is low, the CPU is pinned, or a GPU is busy with something other than Ankr (a game, a render).
 - The UI holds one WebSocket per node. The connection carries live stats and all chat streams together, so many panes can stream at once without hitting the browser's limit of 6 connections per host.
 
@@ -143,6 +201,30 @@ In the desktop app (`desktop/ankr`), Agentic Mode is the computer's own mode. De
   Then run `cua-driver kwin-capture on` once, for exact window pictures and activation on KWin. For the agent to click and type in windows on Plasma, also run `desktop/kwin-helper/install.sh`. It builds Cua's KWin helper (its input gate lets the driver's input reach only the window it names) against your KWin with Nix, installs it in your user profile together with `gdbus` (glib) if that is missing (the driver finds the helper with it), and loads it. Run it again after a KWin upgrade; `--uninstall` removes the helper.
 
   The agents' `desktop` tool is offered whenever a desktop is configured, and works across the desktop, not just the browser. `look` gives the model a window's screenshot (engines that take images, e.g. a model listing `image` in its input modalities) and its controls with element tokens; `act` sends one click, type, key, hotkey, scroll or drag and returns the window as it is afterwards, with a red ring where a pixel click landed. A dialog or menu that opens is shown as its own window. Input the driver cannot send in the background is sent in the foreground (the window is activated first); text the keyboard layout has no key for is pasted through the clipboard, which is put back. `open` starts an app or a URL, and `screen` shows the whole display. Screenshots are 960 px. Only the newest views keep their screenshots and control lists on the wire (2 to 4); older ones become a line of text in batches, never one per step, so each request extends the previous one and the engine's prompt cache holds. Steps right after a desktop call use `reasoning_effort` low where the engine lists it (`performance.desktopEffort`); on engines that take `reasoning_effort` but no thinking budget, steps Ankr would give a thinking budget get the nearest effort instead. Input the driver refused in the background once for an app goes to the foreground directly after that. Window ids stay with their windows: KWin renumbers its list when a window comes or goes, so Ankr follows each window from list to list and translates its own id to the driver's on every call (an id whose window closed is refused, never passed to another window). When the driver walks a whole app (two browser windows it cannot tell apart), only the frame of the window asked for is shown; an empty tree is read once more. The prompt puts keys before clicks (with a table of common shortcuts); `zoom` magnifies part of a screenshot, and act with `zoomed` clicks in it; each act says what changed (title, tabs), or that nothing did, and after two pixel clicks with no effect the model is told to stop guessing. A window that is not on screen is brought up before it is acted on. A fetch a site turns away (403, bot walls, captchas) gets a note to open it in the browser on the desktop instead of asking the user, and one agent works the desktop at a time. One action runs per reply, and the tool says when input is unavailable. The node uses the driver's native Wayland backend under Wayland. Only UIs on the same machine see the desktop, unless `desktop.remote` is `true`. You may also want `cua-driver telemetry disable`.
+
+## Voice: dictation and spoken replies
+
+- **Dictation.** Click the mic in a chat's composer and talk, then click again to stop. Or hold
+  **Ctrl+Shift+Space** in the focused chat to talk while it is held. What you say shows above the
+  composer as it is understood. The finished words go into the composer for you to edit and send;
+  nothing is sent by itself. The ring around the mic shows the input level.
+- **Where the speech goes.** Dictation uses the node's own Whisper: a whisper.cpp server on the node's
+  machine, e.g. `whisper-server -m ggml-base.en.bin --port 8178`. Set `WHISPER_URL` or
+  `voice.whisperUrl` in `node.json` to use another address, and `voice.language` for another
+  language (default: detected). The audio goes from the browser to the node and from the node to
+  Whisper, nowhere else. Each request has 30 seconds.
+- **How it listens.** Speech is told from silence against a noise floor learned from the last
+  second. A short pause sends the clip at once, and clips of one sentence are joined. Whisper also
+  starts early: on a short pause, and every 300 ms of speech for the live preview. So the text is
+  there soon after you stop.
+- **Replies out loud.** In **Resources** → **Voice**, *Read replies aloud* speaks each chat's final
+  answer with this machine's speech voices. Pick the voice there; the setting is this window's own.
+- **Agent tools.** `speak` says something, or plays a WAV from the workspace, through the open Ankr
+  windows; agents use it when you ask to hear something. `transcribe` turns an audio file in the
+  workspace into text, and is offered while Whisper answers (checked every 5 minutes).
+- The audio path is ported from autobot's local Whisper path (MIT, Saad Kamal and Opensky contributors):
+  its audio worklet (20 ms PCM16 blocks), voice detection with early transcription, utterance
+  queue and reply speaker.
 
 ## Agents and tools
 
@@ -467,8 +549,8 @@ Tool calls go to engines natively (OpenAI `tools`). For a server without a tool-
 ## Node config reference
 
 `~/ankr/node.json` (or `$ANKR_CONFIG`) is created on first start. Every key is optional. Engines,
-policy, routing, thinking, notifications and SSH hosts apply within seconds of saving; other keys
-apply when the node restarts. `ANKR_HOST`, `ANKR_PORT` and `ANKR_TOKEN` override `host`, `port` and
+policy, routing, thinking, hooks, notifications and SSH hosts apply within seconds of saving; other
+keys apply when the node restarts. `ANKR_HOST`, `ANKR_PORT` and `ANKR_TOKEN` override `host`, `port` and
 `token`.
 
 | Key | Default | What |
@@ -495,11 +577,12 @@ apply when the node restarts. `ANKR_HOST`, `ANKR_PORT` and `ANKR_TOKEN` override
 | `triggers` | generated | `token` for `POST /api/trigger`. |
 | `ssh` | none | `hosts`: alias → `"user@host:port"` or `{ host, user, port, identityFile, note }`. See [SSH](#ssh). |
 | `workers` | offered when signed in | `claude` and `codex`: `enabled`, `bin`, `model`, `maxTurns`, `timeoutMin` (60), `maxConcurrent` (3), `args`. |
+| `voice` | Whisper at `http://127.0.0.1:8178` | `whisperUrl` (`$WHISPER_URL` wins), `language` (`auto`). See [Voice](#voice-dictation-and-spoken-replies). |
 | `desktop` | off | Turns on real windows and the desktop tool: `driver` (path to `cua-driver`; else `$ANKR_CUA_DRIVER` or PATH), `wayland` (true under Wayland), `hideApps` (apps left off the shelf), `remote` (`false`: only UIs on this machine see the desktop). |
 
 ## Keys
 
-`Super+A` / `Alt+A` Desktop or Agentic Mode · `Esc` (Agentic Mode) stop the agent, or send the pane in front back · `Ctrl+K` palette · `Alt+arrows` focus the pane in that direction · `Alt+N` new chat · `Alt+\` new chat to the right · `Alt+-` new chat below · `Alt+W` close (chats go to History) · `Alt+M` maximize · `Alt+R` resources · `Alt+1–9` workspaces · `Alt+B` sidebar
+`Super+A` / `Alt+A` Desktop or Agentic Mode · `Ctrl+Shift+Space` (held) dictate into the focused chat · `Esc` (Agentic Mode) stop the agent, or send the pane in front back · `Ctrl+K` palette · `Alt+arrows` focus the pane in that direction · `Alt+N` new chat · `Alt+\` new chat to the right · `Alt+-` new chat below · `Alt+W` close (chats go to History) · `Alt+M` maximize · `Alt+R` resources · `Alt+1–9` workspaces · `Alt+B` sidebar
 
 In the desktop app (`desktop/ankr`) these also work: `Ctrl+T` or `Ctrl+N` new chat · `Ctrl+W` close · `Ctrl+Shift+W` delete for good · `Ctrl+Shift+T` reopen the last closed chat · `Ctrl+Tab` / `Ctrl+Shift+Tab` next/previous pane · `Ctrl+1–9` workspaces · `Ctrl+B` sidebar · `Ctrl+M` maximize · `F11` fullscreen · `Ctrl+R` reload · `Ctrl+=`/`Ctrl+-`/`Ctrl+0` zoom · `Ctrl+Q` quit.
 
@@ -547,6 +630,9 @@ Each run saves a manifest, request timings, scores and per-task summaries under 
 - **The desktop tool says input is unavailable.** Cua's KWin helper isn't loaded. Run
   `desktop/kwin-helper/install.sh`, and run it again after every KWin upgrade. Run
   `cua-driver kwin-capture on` once for exact window pictures.
+- **Dictation says there is no Whisper server.** Start `whisper-server` on the node's machine (port
+  8178), or point `WHISPER_URL` at it. A browser opened from another machine over plain http may not
+  get the microphone at all: browsers allow it only on https or localhost.
 - **Where to look.** The node logs to `~/ankr/ankrd.log` when the desktop app or a self-restart
   starts it, and to the terminal under `npm run dev`. The model-side history of each chat is in
   `~/ankr/threads/`.
@@ -568,4 +654,5 @@ Issues and pull requests are welcome.
 
 [MIT](LICENSE). Parts are derived from or inspired by other open-source work, each credited where
 it is used: Cua Driver and its KWin helper (MIT, fetched at build time, not vendored); autobot's way of
-starting the driver (MIT); and Veda's Agentic Mode layout (inspiration only, no code copied).
+starting the driver and its local Whisper audio path, ported for dictation and spoken replies (MIT,
+Saad Kamal and Opensky contributors); and Veda's Agentic Mode layout (inspiration only, no code copied).

@@ -16,6 +16,15 @@ const VERSION = 1;
 const SAVE_DELAY_MS = 500;
 /** Synchronous copy written as the page goes away: an IndexedDB write started then may never land. */
 const BACKUP = 'ankr.state.backup';
+/** When the backup was saved, kept beside it so it can be compared without parsing megabytes. */
+function backupAt(): number {
+  try {
+    const at = localStorage.getItem(`${BACKUP}.at`);
+    if (at !== null) return Number(at) || 0;
+    return JSON.parse(localStorage.getItem(BACKUP) ?? 'null')?.at ?? 0; // saved before the time was kept beside it
+  } catch { return 0; }
+}
+function dropBackup() { try { localStorage.removeItem(BACKUP); localStorage.removeItem(`${BACKUP}.at`); } catch { /* no storage */ } }
 
 let db: Promise<IDBDatabase> | null = null;
 function open(): Promise<IDBDatabase> {
@@ -143,7 +152,10 @@ async function writeLocal(snap: Saved): Promise<void> {
 }
 
 const NODE_STATE = '/api/uistate';
-const NODE_SAVE_DELAY_MS = 3000;
+/** The node's copy (shared with the desktop app) is the whole workspace, megabytes once there is
+ *  history: pushed at most every 30 s while things change, and at once when the page is hidden.
+ *  IndexedDB, written every few seconds, covers the time in between on this machine. */
+const NODE_SAVE_DELAY_MS = 30_000;
 
 async function fromNode(): Promise<Saved | undefined> {
   try {
@@ -233,7 +245,7 @@ const write = () => {
   writeLocal(snap)
     .then(() => {
       // IndexedDB now has this state: drop the backup unless it holds something newer.
-      try { if ((JSON.parse(localStorage.getItem(BACKUP) ?? 'null')?.at ?? 0) <= (snap.at ?? 0)) localStorage.removeItem(BACKUP); } catch { localStorage.removeItem(BACKUP); }
+      if (backupAt() <= (snap.at ?? 0)) dropBackup();
     })
     .catch((e) => console.warn('ankr: saving UI state failed', e));
 };
@@ -246,6 +258,8 @@ export function saveState(s: State) {
   timer ??= setTimeout(write, SAVE_DELAY_MS);
 }
 
+let backedUpAt = 0;
+
 /** Save now: the page is going away (or hidden, and may be killed). */
 export function flushState() {
   if (timer) { clearTimeout(timer); write(); }
@@ -257,9 +271,13 @@ export function flushState() {
     fetch(NODE_STATE, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive: body.length < 60_000 }).catch(() => {});
   }
   // Also synchronously, in case the IndexedDB write doesn't finish before the page dies.
-  if (last) {
-    let at = 0;
-    try { at = JSON.parse(localStorage.getItem(BACKUP) ?? 'null')?.at ?? 0; } catch { /* corrupt backup */ }
-    if (at <= (last.at ?? 0)) try { localStorage.setItem(BACKUP, JSON.stringify(last)); } catch { /* over quota: IndexedDB only */ }
+  // Only when something changed since the last backup, and only while it fits: localStorage holds
+  // about 5 MB, and serializing a larger workspace on every hide is work that can only fail.
+  // Another window may have backed up something newer: its time is kept beside the backup (small,
+  // so it is cheap to read).
+  if (last && (last.at ?? 0) > backedUpAt) {
+    backedUpAt = last.at ?? 0;
+    const body = backupAt() <= backedUpAt ? JSON.stringify(last) : '';
+    if (body && body.length < 4_000_000) try { localStorage.setItem(BACKUP, body); localStorage.setItem(`${BACKUP}.at`, String(backedUpAt)); } catch { /* over quota: IndexedDB only */ }
   }
 }

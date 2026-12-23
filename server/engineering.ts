@@ -132,7 +132,10 @@ export async function validateFile(root: string, path: string, expected?: string
     const s = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     if (/\.jsonl$/i.test(p)) {
       if (!s.trim()) throw new Error('Empty JSONL');
-      for (const line of s.trim().split('\n')) JSON.parse(line);
+      s.split('\n').forEach((line, i) => {
+        if (!line.trim()) return;
+        try { JSON.parse(line); } catch (e) { throw new Error(`line ${i + 1}: ${(e as Error).message}`); }
+      });
     } else JSON.parse(s);
   } else if (/\.[cm]?[jt]s$/i.test(p)) {
     // Node's --check parses .ts files as JavaScript. Use its TypeScript parser
@@ -192,8 +195,9 @@ const successful = (result: string) => {
 };
 
 async function startProcess(owner: string, command: string, timeout: number, env: ToolEnv) {
-  if ([...jobs.values()].filter(j => j.owner === owner).length >= 12)
-    throw new Error('Process limit reached. Release unused handles with stop_process.');
+  // Only processes still running count: an exited one's handle is kept so its output can be read.
+  if ([...jobs.values()].filter(j => j.owner === owner && !j.done).length >= 12)
+    throw new Error('Process limit reached: 12 are running. Stop one with stop_process.');
   const id = randomUUID(), ctl = new AbortController();
   const j: Job = { owner, ctl, text: '', cursor: 0, base: 0, readers: new Set() };
   jobs.set(id, j);
@@ -233,7 +237,9 @@ export async function engineering(name: string, a: Record<string, any>, env: Too
   }
   const scoped = { ...env, requireSandbox: env.requireSandbox || env.sandbox !== 'off' };
   if (name === 'git_status' || name === 'git_diff') {
-    await lstat(await inside(env.root, '.git'));
+    await lstat(await inside(env.root, '.git')).catch(() => {
+      throw new Error('no git repository at the workspace root. For a repository in a subfolder, use run_command with git -C <folder>.');
+    });
     const git = 'git --no-optional-locks --literal-pathspecs -c core.fsmonitor=false -c core.untrackedCache=false ';
     const p = relative(env.root, await inside(env.root, a.path ?? '.')) || '.';
     const cmd = name === 'git_status' ? 'status --short' : 'diff --no-ext-diff --no-textconv HEAD -- ' + quote(p);

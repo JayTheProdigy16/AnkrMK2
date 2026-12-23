@@ -5,6 +5,7 @@
 // engine after STICKY_MAX_WAIT_MS, so held lanes can't stall everything bound there.
 import assert from 'node:assert/strict';
 import http from 'node:http';
+const { waitFor } = await import('../server/wait.ts');
 const S = new URL('../server/', import.meta.url).pathname;
 const { EngineRegistry, EngineError } = await import(S + 'engines.ts');
 const { Scheduler, STICKY_MAX_WAIT_MS } = await import(S + 'scheduler.ts');
@@ -30,7 +31,7 @@ const host = { gpusFor: () => ({ gpus: [], vramMiB: 0 }), enginePids: new Map() 
 const reg = new EngineRegistry([{ id: 'nf', url: `http://127.0.0.1:${srv.address().port}`, label: 'NF', kind: 'ninfer', maxConcurrency: 4 }], [], host);
 reg.start();
 const eng = reg.get('nf');
-for (let i = 0; i < 50 && eng.status.state !== 'up'; i++) await new Promise((r) => setTimeout(r, 100));
+await waitFor(() => eng.status.state === 'up', { timeoutMs: 5000 });
 assert.equal(eng.status.state, 'up');
 
 // L1: the server reports work → the request is not declared lost (the unit check, with a fake clock).

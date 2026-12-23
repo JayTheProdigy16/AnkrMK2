@@ -92,6 +92,7 @@ const { execTool, htmlToText } = await import(S + 'tools.ts');
 const { HostMonitor } = await import(S + 'host.ts');
 import { symlinkSync, readdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+const { waitFor } = await import('../server/wait.ts');
 await sleepMs(300);
 const hook = []; // requests received by the fake ntfy/webhook server
 const hookSrv = http.createServer(async (req, res) => { let b = ''; for await (const c of req) b += c; hook.push({ url: req.url, headers: req.headers, body: b }); res.end('ok'); });
@@ -118,7 +119,7 @@ ok('F1 notifications: ntfy (title, priority) and webhook (JSON) delivered; failu
   const nodePort = 7400 + Math.floor(Math.random() * 50);
   const child = spawn(process.execPath, [new URL('../server/index.ts', import.meta.url).pathname], { env: { ...process.env, ANKR_CONFIG: conf, ANKR_HOME: home, ANKR_PORT: String(nodePort) }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = ''; child.stdout.on('data', (d) => (log += d)); child.stderr.on('data', (d) => (log += d));
-  for (let i = 0; i < 50 && !/on http/.test(log); i++) await sleepMs(100);
+  await waitFor(() => /on http/.test(log), { timeoutMs: 5000 });
   const token = JSON.parse(readFileSync(conf, 'utf8')).triggers?.token;
   assert.ok(token && token.length > 16, 'trigger token generated and saved');
   const post = (b, tok = token) => fetch(`http://127.0.0.1:${nodePort}/api/trigger`, { method: 'POST', headers: { 'content-type': 'application/json', ...(tok ? { authorization: `Bearer ${tok}` } : {}) }, body: JSON.stringify(b) });
@@ -131,7 +132,7 @@ ok('F1 notifications: ntfy (title, priority) and webhook (JSON) delivered; failu
   assert.equal(j1.queued, 0); assert.equal(j1.chat, 'Alerts');
   r = await post({ prompt: 'and now this', name: 'Alerts' });
   assert.equal((await r.json()).queued, 1, 'a trigger while the chat is busy waits in its queue');
-  for (let i = 0; i < 60 && hook.filter((h) => h.url === '/trig').length < 2; i++) await sleepMs(200);
+  await waitFor(() => hook.filter((h) => h.url === '/trig').length >= 2, { timeoutMs: 12000 });
   const trig = hook.filter((h) => h.url === '/trig').map((h) => JSON.parse(h.body));
   assert.deepEqual(trig.map((t) => t.body), ['First trigger handled.', 'Second trigger handled.'], 'both ran, in order, and each was notified');
   const jobs = JSON.parse(readFileSync(join(home, 'schedules.json'), 'utf8'));
@@ -309,7 +310,7 @@ ok('F8 disks sampled; read_file continuation, broken symlinks listed, bad HTML e
   ], { ag });
   assert.match(r.reqs[0].messages.at(-1).content, /\(The user invoked skill "vps-update": read skills\/vps-update\/SKILL\.md with memory_read first and follow it\.\)/);
   assert.ok(!/notaskill"/.test(r.reqs[0].messages.at(-1).content), 'unknown names are left alone');
-  for (let i = 0; i < 40 && !(existsSync(out) && /END/.test(readFileSync(out, 'utf8'))); i++) await sleepMs(50);
+  await waitFor(() => existsSync(out) && /END/.test(readFileSync(out, 'utf8')), { timeoutMs: 2000 });
   const log = readFileSync(out, 'utf8');
   assert.match(log, /TOOL list_files ok=1/); assert.match(log, /END done .* :: Updated\./);
 }

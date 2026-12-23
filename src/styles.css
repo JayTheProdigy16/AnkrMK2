@@ -363,6 +363,29 @@ body.resizing-col, body.resizing-col * { cursor: row-resize !important; user-sel
 }
 .send:disabled { background: var(--bg-4); color: var(--fg-3); cursor: default; }
 .send:not(:disabled):active { transform: scale(0.94); }
+/* Dictation: the mic (its ring grows with the input level) and the line of what is being said. */
+.mic {
+  position: relative; width: 30px; height: 30px; border-radius: 50%; flex: none;
+  display: grid; place-items: center; color: var(--fg-3);
+  transition: color 0.15s, background 0.15s;
+}
+.mic:hover { color: var(--fg); background: var(--bg-3); }
+.mic.on { color: #111; background: var(--hc); }
+.mic svg { position: relative; }
+.mic-level {
+  position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+  box-shadow: 0 0 0 calc(var(--level, 0) * 7px) color-mix(in srgb, var(--hc) 35%, transparent);
+  transition: box-shadow 60ms linear;
+}
+.mic:not(.on) .mic-level { box-shadow: none; }
+.dictation {
+  position: absolute; left: 12px; right: 12px; bottom: calc(100% + 6px);
+  padding: 5px 10px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--line-2);
+  color: var(--fg-2); font-size: 13px; font-style: italic;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dictation.err { color: var(--err); font-style: normal; white-space: normal; }
+@media (prefers-reduced-motion: reduce) { .mic-level { transition: none; } }
 .suggest {
   position: absolute; left: 0; right: 0; bottom: calc(100% + 6px);
   background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 8px;
@@ -557,6 +580,10 @@ body.resizing-col, body.resizing-col * { cursor: row-resize !important; user-sel
 .res-add-row { display: flex; gap: 6px; }
 .res-add-row input { flex: 1; min-width: 0; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 8px; font-size: 12px; outline: none; }
 .res-add-row input:focus { border-color: var(--accent); }
+.res-add-row select { flex: 1; min-width: 0; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 6px; font-size: 12px; color: var(--fg); }
+.res-add-error { color: var(--err); text-transform: none; letter-spacing: 0; }
+.res-voice { display: grid; gap: 6px; margin-top: 14px; }
+.res-check { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--fg-2); }
 
 /* ───────── Agent additions ───────── */
 .waiting.queued { color: var(--fg-2); background: var(--bg-2); border-color: var(--line-2); }

@@ -8,6 +8,7 @@ import { Agents, readyTasks } from '../server/agents.ts';
 import { WorkerQueue, TeamBudget, RunStats } from '../server/performance.ts';
 import { Recovery } from '../server/recovery.ts';
 import { Checkpoints } from '../server/checkpoints.ts';
+const { waitFor } = await import('../server/wait.ts');
 
 const scratch = await mkdtemp(join(tmpdir(), 'ankr-runtime-'));
 const workspaceRoot = join(scratch, 'workspaces');
@@ -164,7 +165,7 @@ try {
     return { text: 'Done', calls: [], finish: 'stop' };
   };
   assert.match(await invoke(root, 'dispatch_team', { preset: 'pair' }), /Started background/);
-  for (let i = 0; i < 200 && root.bg.size; i++) await sleep(10);
+  await waitFor(() => !root.bg.size, { timeoutMs: 2000 });
   assert.deepEqual(order, ['read', 'check']);
   assert.ok(agents.tasksOf(root).every((t) => t.status === 'done'));
   assert.ok(root.reports.length === 2);

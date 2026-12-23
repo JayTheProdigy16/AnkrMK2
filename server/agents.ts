@@ -31,7 +31,10 @@ import { appendFile, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile }
 import { arch, homedir, type } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { SPEAK_TOOL, TRANSCRIBE_TOOL, speakable, transcribe, type SpeakRequest, type VoiceConfig } from './voice.ts';
+/** NixOS needs its own advice for installing software (no apt, no persistent global installs). */
+const NIXOS = existsSync('/etc/NIXOS');
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Scheduler } from './scheduler.ts';
 import { ANKR_HOME, CONFIG_PATH, type Routing } from './config.ts';
 import type { SearchConfig } from './websearch.ts';
@@ -40,7 +43,7 @@ import { TokenMeter, compact, dropReasoning, exportMarks, importMarks, isOverflo
 import {
   ARCHIVE_PROMPT, ARCHIVE_SYSTEM, DREAM_DEFAULT, MEMORY_EDIT_TOOL, MEMORY_READ_TOOL, MEMORY_SEARCH_TOOL, Memory, redactSecrets,
   type HistoryEntry, type MemoryConfig, words } from './memory.ts';
-import { ASK_TOOL, DESKTOP_TOOL, BASE_TOOLS, BRIEF_MAX, CONCURRENT, SUB_DEFAULT_STEPS, SUB_MAX_STEPS, ORCHESTRATOR_TOOLS, REVIEW_TOOLS, execTool, offloadResult, writeText, sandboxed, readOnlyCommand } from './tools.ts';
+import { ASK_TOOL, DESKTOP_TOOL, inside, BASE_TOOLS, BRIEF_MAX, CONCURRENT, SUB_DEFAULT_STEPS, SUB_MAX_STEPS, ORCHESTRATOR_TOOLS, REVIEW_TOOLS, execTool, offloadResult, writeText, sandboxed, readOnlyCommand } from './tools.ts';
 import { prepareArgs, suggestTool, type ToolDef } from './toolargs.ts';
 
 import { sshCommand, sshFanoutTool, sshHosts, sshTool } from './ssh.ts';
@@ -445,6 +448,9 @@ function sourceDir(): string | null {
  * The built-in ankr-self skill: how Ankr works and how to change it safely, so an agent asked to
  * work on Ankr doesn't have to guess (an agent once restarted the node it was running in).
  */
+/** A shell command that needs node: on NixOS it may not be on the node's PATH, so nix-shell provides it. */
+const withNode = (c: string) => (NIXOS ? `nix-shell -p nodejs --run '${c}'` : c);
+
 function selfGuide(p: { root: string; memory: string; config: string; src: string | null }): string {
   const threads = join(p.root, '..', 'threads');
   const src = p.src ?? '(unknown: Ankr was not started from its source folder)';
@@ -458,7 +464,7 @@ description: How Ankr itself works and how to change it safely: its config, file
 You are an agent inside Ankr. Ankr's node (ankrd, a Node.js process on this machine) runs you: it holds the chats, schedules model requests to the engines, runs tools, and keeps memory.
 
 ## Where things are
-- Config: ${p.config} (JSON). Keys: name, host/port (UI connection), token, engines [{id, url, kind, label, apiKey|apiKeyEnv, maxConcurrency, roles, toolMode, firstChunkTimeoutS, idleTimeoutS}], scanPorts, policy {maxActive, maxSubagents, interactiveReserve, yieldToForeign, gpuBusyPct, ramFloorPct, cpuBusyPct}, workspaceRoot, searxng, search {engines: [duckduckgo, bing, brave, mojeek (default) | marginalia, mwmbl, wikipedia], searxng: "merge" | "fallback" | "off", timeoutS, cacheMin}, commandNetwork, sandbox ("off" | "workspace"), delegation ("adaptive" (default) | "strict" | "prefer"), memory {dream, dreamIntervalH, archive}, routing {pilot, capable, light: [engine id, label or port…], subagents: "choose" | "light" | "capable", fallback}, workers {claude, codex}, heartbeatMin, ssh {hosts: {alias: {host, user, port, identityFile, note}}}.
+- Config: ${p.config} (JSON). Keys: name, host/port (UI connection), token, allowOrigins, engines [{id, url, kind, label, apiKey|apiKeyEnv, maxConcurrency, roles, toolMode, vision, firstChunkTimeoutS, idleTimeoutS, stream}], scanPorts, policy {maxActive, maxSubagents, interactiveReserve, yieldToForeign, gpuBusyPct, ramFloorPct, cpuBusyPct, diskWarnPct}, workspaceRoot, searxng, search {engines: [duckduckgo, bing, brave, mojeek (default) | marginalia, mwmbl, wikipedia], searxng: "merge" | "fallback" | "off", timeoutS, cacheMin}, commandNetwork, sandbox ("off" | "workspace"), delegation ("adaptive" (default) | "strict" | "prefer"), memory {dream, dreamIntervalH, archive}, routing {pilot, capable, light: [engine id, label or port…], subagents: "choose" | "light" | "capable", fallback, spread}, thinking {orchestrator, subagent, reviewer: "on" | "off"}, performance {maxWorkers, maxTurns, maxOutputTokens, loopGuard, adaptiveReasoning, deferredTools, teams, profiles, desktopEffort, …}, notify {ntfy, webhook, desktop}, hooks {runEnd, toolDone}, triggers {token}, desktop {driver, wayland, hideApps, remote}, workers {claude, codex}, heartbeatMin, ssh {hosts: {alias: {host, user, port, identityFile, note}}}.
 - Workspaces: ${p.root}/<workspace>/ (file tools work here); long tool outputs are saved in ${p.root}/../tool-results/, outside the workspaces.
 - Chats: ${threads}/<chat>.json; subagent logs in ${threads}/<chat>.runs/. Use chats_search and chat_read, not commands.
 - Memory and skills: ${p.memory} (a git repo: SOUL.md, USER.md, MEMORY.md, wiki/, skills/). Change it only with memory_edit; commands touching it are refused.
@@ -467,14 +473,14 @@ You are an agent inside Ankr. Ankr's node (ankrd, a Node.js process on this mach
 ## Changing settings
 - Use ankr_info to see the current state (engines, settings, paths, what is running). Don't guess.
 - Edit ${p.config} with a command: read it, change only what was asked, keep it valid JSON (check with: node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" <file>), and back it up first.
-- engines, policy and ssh.hosts apply by themselves within seconds. Everything else (sandbox, delegation, commandNetwork, memory, workspaceRoot, searxng, search, host/port) needs a restart: call restart_ankr.
+- engines, policy, routing, thinking, hooks, notify and ssh.hosts apply by themselves within seconds. Everything else (sandbox, delegation, performance, commandNetwork, memory, workspaceRoot, searxng, search, workers, desktop, host/port) needs a restart: call restart_ankr.
 - Never stop, kill or restart ankrd with a command: that ends the run doing it, and nothing starts it again. restart_ankr is the only safe way: it waits until no agent is working, then restarts the node in place.
 
 ## Changing Ankr's code
 Only when the user asks. Work in ${src}:
 1. Read the code you change first, and keep to its style. Keep changes small and focused.
-2. Typecheck: cd ${src} && nix-shell -p nodejs --run 'node node_modules/typescript/bin/tsc -p server && node node_modules/typescript/bin/tsc --noEmit' (both must print nothing).
-3. Node changes (server/): build with nix-shell -p nodejs --run 'node node_modules/vite/bin/vite.js build -c vite.node.config.ts --logLevel warn', then restart_ankr. UI changes (src/) reload in the browser by themselves when the dev UI is running.
+2. Typecheck: cd ${src} && ${withNode('node node_modules/typescript/bin/tsc -p server && node node_modules/typescript/bin/tsc --noEmit')} (both must print nothing).
+3. Node changes (server/): build with ${withNode('node node_modules/vite/bin/vite.js build -c vite.node.config.ts --logLevel warn')}, then restart_ankr. UI changes (src/) reload in the browser by themselves when the dev UI is running.
 4. Tell the user what changed and how you verified it. If the build fails, fix it or revert; never restart onto a broken build.
 
 ## Building tools for yourself
@@ -597,6 +603,9 @@ export interface AgentOptions {
   engines?: () => EngineStatus[];
   /** A run's pool had no engine up and another engine stood in (index.ts alerts the user). */
   onFallback?: (info: { pool: 'pilot' | 'capable' | 'light'; want: string[]; wantLabels: string; used: string; title: string }) => void;
+  /** Speech (voice.ts): where Whisper is, whether it answers, and how to speak through the windows
+   *  (returns how many windows were told). */
+  voice?: { cfg?: VoiceConfig; up?: () => boolean; speak?: (r: SpeakRequest) => number };
 }
 
 /** Engine pools (routing): the pilot (orchestrator), capable work, lightweight work. */
@@ -624,8 +633,6 @@ interface Run {
   claimed?: string;
   profileSteps?: number;
   tree?: IsolatedTree;
-  overlapping?: boolean;
-  writes?: Map<string,string>;
   resume?: () => void;
   priority: number;
   profile?: string;
@@ -715,7 +722,6 @@ interface Run {
   inferred?: boolean;
   /** An orchestrator under strict delegation that may write a missing deliverable itself (its subagents are done, or time is short). */
   rescue?: boolean;
-  rescueTold?: boolean;
   /** Steps spent writing a missing deliverable after time was up, and final-answer pushbacks over missing files. */
   finalWrites?: number;
   missNudges?: number;
@@ -734,6 +740,8 @@ interface Run {
   jobs?: Map<string, JobDir>;
   frozen?: boolean;
   gate?: Promise<string[]>;
+  /** The final check already asked for its rollback to be re-applied once (see beforeAnswer). */
+  gateRechecked?: boolean;
   gateLines?: string[];
   /** Top-level runs: the system prompt is the lean one (see system). */
   lean?: boolean;
@@ -819,6 +827,8 @@ const parseAfter = (v: unknown): string[] | undefined => {
  * External workers the user asked for by name in this conversation. Only the user's own words count:
  * subagent reports, the restated task list and other automated text in user turns are left out.
  */
+/** Where Ankr's own additions to a user turn begin (see start()). */
+const APPENDED = /\n\n?\((?:Task list from earlier in this conversation|Task list as it stands|Your standing instructions changed|The user invoked|Sent |Required output)|\nOffline task\. Use only local resources\./;
 export function requestedWorkers(history: Turn[] | undefined): Set<WorkerId> {
   const asked = new Set<WorkerId>();
   for (const m of history ?? []) {
@@ -827,7 +837,9 @@ export function requestedWorkers(history: Turn[] | undefined): Set<WorkerId> {
       if (part.startsWith('[Background subagent')) continue;
       const i = part.indexOf("(The user's new message:)\n");
       if (i >= 0) part = part.slice(i);
-      part = part.split('\n\n(Task list from earlier in this conversation')[0];
+      // Only the user's own words count: cut at the first block Ankr appends to the turn (task lists,
+      // changed standing instructions, which name the workers; skills; deliverables; the clock).
+      part = part.split(APPENDED)[0];
       if (/\b(claude[ -]?code|claude|cc)\b/i.test(part)) asked.add('claude');
       if (/\bcodex\b/i.test(part)) asked.add('codex');
     }
@@ -872,6 +884,8 @@ export class Agents {
   private threads = new Map<string, Turn[]>();
   /** Per-thread save chain, so writes land in order. */
   private saving = new Map<string, Promise<void>>();
+  /** Chats the user deleted: subagents still unwinding must not write their files back. */
+  private forgotten = new Set<string>();
   /** Task list per thread (mirrored to <workspace>/.ankr/tasks/<thread>.json). */
   private tasks = new Map<string, Task[]>();
   private busyThreads = new Set<string>();
@@ -945,6 +959,7 @@ export class Agents {
     this.onTasks = opts.onTasks;
     this.engineList = opts.engines ?? (() => []);
     this.onFallback = opts.onFallback ?? (() => {});
+    this.voice = opts.voice ?? {};
     // Scheduled jobs and the heartbeat live beside memory and threads (in ANKR_HOME).
     const hooks = opts.scheduleHooks ?? {};
     this.schedules = new Schedules(join(this.root, '..', 'schedules.json'), join(this.root, '..', 'HEARTBEAT.md'), opts.heartbeatMin ?? 30, {
@@ -1328,7 +1343,7 @@ ${list || '(none yet)'}${kind === 'orchestrator'
     const to = run.emitTo ?? run;
     to.events.push(ev);
     const thread = to.threadId ?? this.runs.get(to.id.split('.')[0])?.threadId;
-    if (thread && !to.finished && this.runs.has(to.id)) this.recovery?.record(thread,to.id,to.events,ev.type==='done'||ev.type==='error');
+    if (thread && !to.finished && this.runs.has(to.id) && !this.forgotten.has(thread)) this.recovery?.record(thread,to.id,to.events,ev.type==='done'||ev.type==='error');
     const seq = to.events.length - 1;
     for (const l of this.listeners) l(to.id, seq, ev);
   }
@@ -1418,7 +1433,7 @@ Report findings directly, citing the source and any remaining uncertainty. If as
     }
     const today = new Date().toISOString().slice(0, 10);
     const sandbox = this.sandboxOff
-      ? "Commands run as the user with real home and sudo -n. On NixOS persist installs with nix profile install nixpkgs#<pkg> or edit /etc/nixos/configuration.nix and run sudo -n nixos-rebuild switch."
+      ? `Commands run as the user with real home and sudo -n.${NIXOS ? " On NixOS persist installs with nix profile install nixpkgs#<pkg> or edit /etc/nixos/configuration.nix and run sudo -n nixos-rebuild switch." : ""}`
       : sandboxed()
         ? `Commands run in a sandbox with the rest of home hidden${this.commandNetwork ? '' : ' and no network'}.`
         : 'Commands run as the user without a sandbox. Be careful.';
@@ -1628,15 +1643,27 @@ ${this.memory.resident()}${this.skillsSection('orchestrator')}`;
         } catch { /* unreadable: skip */ }
       }
       items.sort((a, b) => a.mtime - b.mtime);
-      let n = 0;
+      // Chats already imported by a pass that stopped part-way are not summarized (and appended) again.
+      const from = await this.memory.backfillAt();
+      let n = 0, failed = 0;
       for (const it of items) {
+        if (it.mtime <= from) continue;
         const text = serializeConversation(it.messages.filter((m) => m.role !== 'system'));
-        const summary = await this.summarizeForArchive(text);
+        let summary: string | null;
+        try { summary = await this.summarizeForArchive(text); } catch (e) {
+          // One chat that can't be summarized (too long for the engine) is skipped, not retried forever.
+          failed++;
+          console.error(`[ankrd] memory: could not summarize chat ${it.thread}: ${(e as Error).message}`);
+          // Every chat failing means the engine is away: stop, and resume from here on a later pass.
+          if (failed >= 3 && !n) return;
+          continue;
+        }
         const first = it.messages.find((m) => m.role === 'user')?.content ?? 'chat';
         if (summary) {
           this.memory.archive({ ts: Math.round(it.mtime), thread: it.thread, workspace: '?', title: redactSecrets(first).replace(/\s+/g, ' ').slice(0, 60), summary });
           n++;
         }
+        await this.memory.setState({ backfillAt: it.mtime });
       }
       await this.memory.setState({ backfilled: true });
       if (items.length) console.log(`[ankrd] memory: imported ${n} earlier chat${n === 1 ? '' : 's'} for Dream`);
@@ -1742,6 +1769,8 @@ ${await this.memory.read()}`;
   private async compactThread(threadId: string): Promise<string> {
     if (this.busyThreads.has(threadId)) return 'The agent is working in this chat; run /compact after it finishes.';
     const history = await this.loadThread(threadId);
+    // A run may have started while the history loaded: it owns the chat (and its busy flag) now.
+    if (this.busyThreads.has(threadId)) return 'The agent is working in this chat; run /compact after it finishes.';
     if (!history || history.length < 4) return 'Nothing to compact yet: this chat is short.';
     this.busyThreads.add(threadId);
     const run = this.newRun(`compact-${Date.now().toString(36)}`, 'compact', '', undefined, false);
@@ -1899,6 +1928,7 @@ ${await this.memory.read()}`;
    * whether a run is still working on it. Errors are logged, not thrown.
    */
   private saveThread(threadId: string, messages: Turn[], running = true) {
+    if (this.forgotten.has(threadId)) return Promise.resolve();
     const file = this.threadFile(threadId);
     const body = JSON.stringify({ v: 1, updated: Date.now(), running, steer: this.journal.get(threadId) ?? [], messages, marks: exportMarks(messages) });
     const next = (this.saving.get(threadId) ?? Promise.resolve()).then(async () => {
@@ -1918,7 +1948,11 @@ ${await this.memory.read()}`;
       for (let i = 0; i < 150 && this.busyThreads.has(threadId); i++) await new Promise((res) => setTimeout(res, 100));
       if (this.busyThreads.has(threadId)) return false;
     }
+    this.forgotten.add(threadId);
     this.threads.delete(threadId);
+    this.threadEngine.delete(threadId);
+    this.seenPrompt.delete(threadId);
+    this.promptStale.delete(threadId);
     this.threadDeadline.delete(threadId);
     this.threadModel.delete(threadId);
     this.tasks.delete(threadId);
@@ -1946,6 +1980,7 @@ ${await this.memory.read()}`;
   /** Start a run for a chat pane. Returns immediately; progress arrives as events. */
   start(req: RunRequest) {
     if (!req.runId || typeof req.runId !== 'string') throw new Error('A run id is required');
+    if (req.threadId) this.forgotten.delete(req.threadId);
     if (req.deliverables != null && (!Array.isArray(req.deliverables) || !req.deliverables.every(path=>typeof path==='string' && path.trim())))
       throw new Error('Deliverables must be a list of file paths');
     if (this.runs.has(req.runId)) throw new Error('run id in use');
@@ -2117,10 +2152,10 @@ ${await this.memory.read()}`;
     const ssh = sshTool();
     const fan = sshFanoutTool();
     // desktop only when this node owns a display (node.json desktop block).
-    const extra = [...engineeringTools, ...(ssh ? [ssh] : []), ...(fan ? [fan] : []), ...(hasNodeDesktop() ? [DESKTOP_TOOL] : []), RUN_SKILL_TOOL, WORKSPACE_HISTORY_TOOL];
+    const extra = [...engineeringTools, ...(ssh ? [ssh] : []), ...(fan ? [fan] : []), ...(hasNodeDesktop() ? [DESKTOP_TOOL] : []), ...(this.voice.up?.() ? [TRANSCRIBE_TOOL] : []), RUN_SKILL_TOOL, WORKSPACE_HISTORY_TOOL];
     // Subagents read memory; only the orchestrator (and Dream) change it.
     if (kind === 'orchestrator') {
-      const all = [...ORCHESTRATOR_TOOLS, MANAGE_SUBAGENTS_TOOL, SCHEDULE_TOOL, ANKR_INFO_TOOL, RESTART_ANKR_TOOL, MEMORY_READ_TOOL, MEMORY_SEARCH_TOOL, MEMORY_EDIT_TOOL, CHATS_SEARCH_TOOL, CHAT_READ_TOOL, ...extra];
+      const all = [...ORCHESTRATOR_TOOLS, MANAGE_SUBAGENTS_TOOL, SCHEDULE_TOOL, ANKR_INFO_TOOL, RESTART_ANKR_TOOL, MEMORY_READ_TOOL, MEMORY_SEARCH_TOOL, MEMORY_EDIT_TOOL, CHATS_SEARCH_TOOL, CHAT_READ_TOOL, ...(this.voice.speak ? [SPEAK_TOOL] : []), ...extra];
       // Strict delegation: running commands, writing files and SSH happen only in subagents, so
       // that work (and its output) never fills the conversation's own context.
       return this.strict ? all.filter((t) => !EXECUTION_TOOLS.has(t.function.name)) : all;
@@ -2160,6 +2195,24 @@ ${await this.memory.read()}`;
     });
   }
 
+  /**
+   * A background report for a lead: into its loop while it runs; else to the run working in that
+   * chat now (the user sent another message meanwhile); else into the chat's journal, which the next
+   * message reads. The journal is the chat's current one: an ended run's own list is not read again.
+   */
+  private deliverReport(run: Run, text: string) {
+    if (run.inLoop) { run.reports.push(text); run.wake?.(); return; }
+    const threadId = run.threadId;
+    if (!threadId || this.forgotten.has(threadId)) return;
+    const live = [...this.runs.values()].find((r) => r !== run && r.threadId === threadId && r.inLoop && !r.finished);
+    if (live) { live.reports.push(text); live.wake?.(); return; }
+    const journal = this.journal.get(threadId) ?? run.steer;
+    this.journal.set(threadId, journal);
+    journal.push(text);
+    const history = this.threads.get(threadId) ?? run.history;
+    if (history) void this.saveThread(threadId, history, this.busyThreads.has(threadId));
+  }
+
   private async loop(run: Run, messages: Turn[], opts: LoopOpts): Promise<string> {
     run.inLoop = true;
     try {
@@ -2178,6 +2231,8 @@ ${await this.memory.read()}`;
       }
       // Orchestrator runs keep them in the thread's journal; a subagent can't take them any more.
       if (!run.threadId) run.steer.length = 0;
+      // Reports that came in during the last step (step limit, time up) would be lost with the loop.
+      else if (run.reports.length) for (const text of run.reports.splice(0)) this.deliverReport(run, text);
     }
   }
 
@@ -2473,9 +2528,14 @@ ${await this.memory.read()}`;
       return `A reviewer's REVISE verdict has not been acted on:\n${[...run.revise].map(([id, notes]) => `- ${id}: ${notes.slice(0, 400)}`).join('\n')}\nAct on it before you answer (spawn_subagent with resume and the notes, or fix it yourself), or say plainly in your answer what is still wrong.`;
     }
     if (kind === 'orchestrator' && !run.gate && run.jobs?.size) {
-      run.gate = this.finalGate(run, false);
+      run.gate = this.finalGate(run, false).catch((e) => { console.error(`[ankrd] final check of ${run.id}: ${(e as Error).message}`); return [] as string[]; });
       const lines = run.gateLines = await run.gate;
-      if (lines.length && room) return `${lines.join('\n')}\n${GATE_NOTE}`;
+      if (lines.length && room) {
+        // The agent is told to put its changes back: check them once more when it answers again (and
+        // let the deadline check run), instead of taking the re-applied changes untested.
+        if (!run.gateRechecked) { run.gateRechecked = true; run.gate = undefined; }
+        return `${lines.join('\n')}\n${GATE_NOTE}`;
+      }
     }
     return null;
   }
@@ -2901,13 +2961,6 @@ ${await this.memory.read()}`;
     if (kind !== 'reviewer' && kind !== 'dream' && !['explorer', 'researcher', 'reviewer'].includes(run.profile ?? '')
       && run.stats.stalled(c.name, a ?? {}, state === 'done' && changing && !readOnlyCall(c.name, a ?? {}))) result += `\n\n${STALL_NOTE}`;
     if (state === 'done' && a && ['write_file','edit_file','apply_patch'].includes(c.name)) {
-      const dir = run.root ?? this.workspaceDir(run.workspace);
-      if (kind === 'subagent' && this.ownWorkspace(dir)) {
-        const head = await this.checkpoints.head(dir);
-        if (head) for (const item of c.name === 'apply_patch' ? a.edits : [a]) {
-          (run.writes ??= new Map()).set(relative(dir, resolve(dir, item.path)), head);
-        }
-      }
       if (run.deliverables?.length && run.stats.firstArtifactMs == null) await this.missingOutputs(run);
     }
     if (state === 'done' && a && changing) result += await this.afterChange(run, c.name, a, outputs);
@@ -2959,6 +3012,8 @@ ${await this.memory.read()}`;
   }
 
   /** Run one validated call. Throws for errors the model should see as `error: …`. */
+  private voice: NonNullable<AgentOptions['voice']> = {};
+
   private async dispatch(run: Run, c: RawCall, a: Record<string, any>, kind: Kind): Promise<string> {
     const env = { root: run.root ?? this.workspaceDir(run.workspace), searxng: this.searxng, search: this.search, signal: run.ctl.signal, commandNetwork: this.commandNetwork && !run.offline, requireSandbox:run.offline, sandbox: this.sandboxOff && !run.offline ? 'off' as const : 'workspace' as const };
     if (engineeringNames.has(c.name)) {
@@ -3220,6 +3275,24 @@ ${await this.memory.read()}`;
           live.end();
         }
       }
+      case 'transcribe': {
+        const file = await inside(env.root, String(a.path ?? ''));
+        const text = await transcribe(await readFile(file), { cfg: this.voice.cfg, signal: run.ctl.signal, name: basename(file) });
+        return text ? `Transcript of ${a.path}:\n${text}` : `Nothing was said in ${a.path} (Whisper heard silence or noise).`;
+      }
+      case 'speak': {
+        if (!this.voice.speak) throw new Error('speech is not available on this node');
+        let audio: SpeakRequest['audio'];
+        if (a.path) {
+          const data = await readFile(await inside(env.root, String(a.path)));
+          if (data.length > 8 << 20) throw new Error('the audio file is over 8 MB');
+          audio = { format: 'wav', data: data.toString('base64') };
+        }
+        const text = a.path ? undefined : speakable(String(a.text ?? '')).slice(0, 4000);
+        if (!audio && !text) throw new Error('give text to say, or path to a .wav file');
+        const n = this.voice.speak({ text, voice: a.voice ? String(a.voice) : undefined, audio });
+        return n ? `Sent to ${n} open Ankr window${n === 1 ? '' : 's'} to ${audio ? 'play' : 'speak'}.` : 'Not spoken: no Ankr window is open to speak it. Tell the user in your answer instead.';
+      }
       case 'desktop': {
         // One screen, one driver: while an agent is working the desktop (it acted or opened something
         // in the last minute), another one acting on it would fight it for focus and windows.
@@ -3386,7 +3459,12 @@ ${await this.memory.read()}`;
     let child: Run | undefined;
     const done = this.subagent(run, spec, (ch) => { child = ch; run.bg.set(ch.id, ch); });
     const id = child!.id;
-    done.then((report) => {
+    // A subagent that throws before it could report (its setup failed) still ends, with a report
+    // saying so: otherwise it would stay in run.bg and the lead would wait for it for good.
+    done.catch((e: Error) => {
+      if (!child!.finished) this.finish(child!);
+      return `[${id} failed before it could report: ${e.message}]`;
+    }).then((report) => {
       run.bg.delete(id);
       if(run.inLoop)this.dispatchReady(run);
       const others = [...run.bg.values()];
@@ -3398,14 +3476,7 @@ ${await this.memory.read()}`;
       const list = this.tasksOf(run);
       const listNow = list.some((t) => t.status !== 'done') ? `\nTask list now:\n${renderTasks(list)}` : '';
       const text = `[Background subagent ${id} ("${spec.title}") has finished. This is its automated report, not a message from the user.]\n${still}${next}${listNow}\n${this.capacity(run)}\n\n${report}`;
-      if (run.inLoop) {
-        run.reports.push(text);
-        run.wake?.();
-      } else if (run.threadId && run.history) {
-        // The run already ended: keep the report in the chat's journal for the next message.
-        run.steer.push(text);
-        void this.saveThread(run.threadId, run.history, false);
-      }
+      this.deliverReport(run, text);
     });
     return `Started background ${spec.worker ? `${workerLabel(spec.worker)} worker` : 'subagent'} ${id} ("${spec.title}"). ${this.capacity(run)} Its report arrives here by itself when it finishes: do not poll or wait for it, carry on with the user. To add instructions or stop it, use manage_subagents.`;
   }
@@ -3520,12 +3591,6 @@ ${await this.memory.read()}`;
     child.profileSteps = spec.profile ? this.perf.profiles?.[spec.profile]?.maxSteps : undefined;
     child.priority = this.tasksOf(parent).find(t => t.id === taskId)?.priority ?? 0;
     child.tree=spec.tree;
-    for (const other of this.runs.values()) {
-      if(other!==child && !other.finished && other.id.includes('.') && (other.root ?? this.workspaceDir(other.workspace))===cwd) {
-        child.overlapping=true;
-        other.overlapping=true;
-      }
-    }
     child.offline ||= !!spec.offline;
     child.deliverables = spec.deliverables;
     child.cli = spec.worker;
@@ -3566,6 +3631,12 @@ ${await this.memory.read()}`;
     let stop: { kind: 'question' | 'blocked'; text: string } | undefined;
     const keep = () => { if (session) child.resumable = { worker: spec.worker!, session, cwd, title, taskId }; };
     const cliPass = async (prompt: string) => {
+      // Messages are taken while a pass runs; between passes (during its review) they would never
+      // be delivered, so manage_subagents says so instead of accepting them.
+      child.inLoop = true;
+      try { return await cliPassInner(prompt); } finally { child.inLoop = false; }
+    };
+    const cliPassInner = async (prompt: string) => {
       let r = await this.workers.run(spec.worker!, { prompt, cwd, session, signal: child.ctl.signal, emit: (e) => this.emit(child, e) });
       session = r.session ?? session;
       keep();
@@ -4203,7 +4274,7 @@ ${await this.memory.read()}`;
   /** Save a finished subagent's events next to its chat's history (merged, so the file stays small). */
   private async saveRunLog(parent: Run, child: Run, task: string) {
     const threadId = parent.threadId ?? this.runs.get(parent.id.split('.')[0])?.threadId;
-    if (!threadId) return;
+    if (!threadId || this.forgotten.has(threadId)) return;
     try {
       const dir = this.runLogDir(threadId);
       await mkdir(dir, { recursive: true });

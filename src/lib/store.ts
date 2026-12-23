@@ -171,7 +171,6 @@ export type Action =
   | { type: 'appendStream'; pane: string; id: string; text: string; reasoning: string; runId?: string; seen?: number }
   /** Live output of a running command, appended to its tool row (keeps the last 200k characters). */
   | { type: 'appendToolOutput'; pane: string; id: string; text: string }
-  | { type: 'appendDoc'; pane: string; text: string }
   /** A chat pane's agent replaced its task list: update its tasks pane, opening one if needed. */
   | { type: 'tasks'; parent: string; tasks: Task[] }
   /** The parent's run ended: close its tasks pane if every task is settled and no new run started.
@@ -179,6 +178,9 @@ export type Action =
   | { type: 'tidyTasks'; parent: string }
   | { type: 'activity'; pane: string; row: RunRecord; reviewerId?: string }
   | { type: 'patchPane'; id: string; patch: Partial<Pane> }
+  /** A run's own status: applied only while the pane still belongs to that run (or to none), so a
+   *  finished or replayed run never clears the run the pane has moved on to. */
+  | { type: 'patchRun'; id: string; runId?: string; patch: Partial<Pane> }
   | { type: 'runSeen'; pane: string; runId: string; seen: number }
   | { type: 'toggleMax' }
   | { type: 'toggleTabs' }
@@ -403,8 +405,6 @@ export function reducer(s: State, a: Action): State {
     }
     case 'appendToolOutput':
       return mapMsg(s, a.pane, a.id, (m) => (m.tool ? { ...m, tool: { ...m.tool, live: ((m.tool.live ?? '') + a.text).slice(-200_000) } } : m));
-    case 'appendDoc':
-      return mapPane(s, a.pane, (p) => ({ ...p, doc: (p.doc ?? '') + a.text, tokens: p.tokens + Math.ceil(a.text.length / 4) }));
     case 'activity':
       return mapPane(s, a.pane, (p) => {
         const rows = p.activity ?? [];
@@ -418,6 +418,9 @@ export function reducer(s: State, a: Action): State {
           .filter((r) => !r.ended || ++finished <= 40) };
       });
     case 'patchPane':
+      return mapPane(s, a.id, (p) => ({ ...p, ...a.patch }));
+    case 'patchRun':
+      if (a.runId && s.panes[a.id]?.runId && s.panes[a.id].runId !== a.runId) return s;
       return mapPane(s, a.id, (p) => ({ ...p, ...a.patch }));
     case 'runSeen':
       if (s.panes[a.pane]?.runId !== a.runId || (s.panes[a.pane].runSeen ?? 0) >= a.seen) return s;

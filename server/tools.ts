@@ -6,7 +6,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -153,15 +153,44 @@ export async function inside(root: string, p = '.'): Promise<string> {
 
 // ───────── web ─────────
 
-function privateIp(ip: string) {
-  if (ip.includes(':')) {
-    const l = ip.toLowerCase();
-    if (l.startsWith('::ffff:')) return privateIp(l.slice(7));
-    return l === '::1' || l === '::' || l.startsWith('fc') || l.startsWith('fd') || l.startsWith('fe80');
+/** An IPv6 address as its eight 16-bit groups (an embedded dotted quad included), or undefined. */
+function v6Groups(ip: string): number[] | undefined {
+  let l = ip.toLowerCase().replace(/%.*$/, '');
+  const quad = l.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (quad) {
+    const [a, b, c, d] = quad.slice(1).map(Number);
+    if ([a, b, c, d].some((x) => x > 255)) return undefined;
+    l = `${l.slice(0, quad.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
   }
-  const [a, b] = ip.split('.').map(Number);
+  const halves = l.split('::');
+  if (halves.length > 2) return undefined;
+  const part = (h: string) => (h ? h.split(':') : []);
+  const head = part(halves[0]), tail = halves.length === 2 ? part(halves[1]) : [];
+  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
+  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return undefined;
+  const groups = [...head, ...Array(fill).fill('0'), ...tail].map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return groups.length === 8 && groups.every((g) => !Number.isNaN(g)) ? groups : undefined;
+}
+
+/** Not on the public internet: this machine, private networks, the tailnet, link-local, multicast,
+ *  reserved ranges, and IPv4 written in IPv6 forms (mapped, compatible, NAT64, 6to4). Unparseable: private. */
+function privateIp(ip: string): boolean {
+  if (ip.includes(':')) {
+    const g = v6Groups(ip);
+    if (!g) return true;
+    const v4 = (hi: number, lo: number) => privateIp(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    const zero = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
+    if (zero(0, 5) && g[5] === 0xffff) return v4(g[6], g[7]); // ::ffff:a.b.c.d
+    if (zero(0, 6)) return v4(g[6], g[7]); // ::a.b.c.d, ::1, ::
+    if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4(g[6], g[7]); // NAT64
+    if (g[0] === 0x2002) return v4(g[1], g[2]); // 6to4
+    return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0 || (g[0] & 0xff00) === 0xff00;
+  }
+  const n = ip.split('.').map(Number);
+  if (n.length !== 4 || n.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return true;
+  const [a, b] = n;
   return a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) ||
-    (a === 169 && b === 254) || (a === 100 && b >= 64 && b < 128);
+    (a === 169 && b === 254) || (a === 100 && b >= 64 && b < 128) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
 }
 
 /** Agents may only reach the public internet: not this machine, the LAN or the tailnet. */
@@ -229,21 +258,29 @@ async function fetchDoc(raw: string, signal: AbortSignal): Promise<Doc | string>
     if (r.status === 304 && old) { await r.body?.cancel(); old.at = Date.now(); return old; }
     if (r.status >= 300 && r.status < 400 && r.headers.get('location')) { await r.body?.cancel(); url = new URL(r.headers.get('location')!, url); continue; }
     const type = r.headers.get('content-type') ?? '';
+    // Not text: said from the headers, without downloading it (a PDF or an archive can be large).
+    if (r.ok && type && !/text|json|xml|javascript/.test(type)) {
+      await r.body?.cancel();
+      const length = r.headers.get('content-length');
+      return `${url} is ${type}${length ? ` (${length} bytes)` : ''}; not text.`;
+    }
+    // An error page is only quoted in part, so only a part of it is read.
+    const limit = r.ok ? 3 << 20 : 64 << 10;
     const reader = r.body?.getReader();
     const chunks: Uint8Array[] = [];
-    let size = 0;
+    let size = 0, truncated = false;
     while (reader) {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.length;
       chunks.push(value);
-      if (size > 3 << 20) { await reader.cancel(); break; }
+      if (size > limit) { truncated = true; await reader.cancel(); break; }
     }
     const body = Buffer.concat(chunks).toString('utf8');
     if (!r.ok) return `HTTP ${r.status} from ${url}\n${cap(body, 500)}`;
-    if (!/text|json|xml|javascript/.test(type) && type) return `${url} is ${type} (${size} bytes); not text.`;
+    const text = /html/.test(type) ? htmlToText(body) : body;
     const doc: Doc = {
-      url: url.href, text: /html/.test(type) ? htmlToText(body) : body, at: Date.now(),
+      url: url.href, text: truncated ? `${text}\n\n[Only the first 3 MB of this document were downloaded; the rest is not here.]` : text, at: Date.now(),
       etag: r.headers.get('etag') ?? undefined, lastModified: r.headers.get('last-modified') ?? undefined,
     };
     docCache.delete(key);
@@ -332,6 +369,12 @@ async function writeText(root: string, p: string, content: string, append = fals
   try {
     const st = await file.stat();
     if (!st.isFile() || st.nlink !== 1) throw new Error('Expected a regular file without hard links');
+    // A folder on the way may have been swapped for a symlink after inside() checked the path (a
+    // racing process): check where the opened file really is before writing to it.
+    if (process.platform === 'linux') {
+      const realRoot = await realpath(root), opened = await realpath(`/proc/self/fd/${file.fd}`);
+      if (opened !== realRoot && !opened.startsWith(realRoot + sep)) throw new Error(`path escapes the workspace: ${p}`);
+    }
     if (!append) await file.truncate(0);
     await file.writeFile(content);
     if (append) return `appended ${Buffer.byteLength(content)} bytes to ${relative(root, target)} (now ${(await file.stat()).size} bytes)`;
@@ -407,6 +450,12 @@ export async function offloadResult(store: string, bucket: string, id: string, t
 // ───────── commands ─────────
 
 const bubblewrap = process.env.ANKR_BWRAP || 'bwrap';
+/** /run/user/<uid> holds the session bus, keyring, gpg and ssh agents; the Docker socket is root on
+ *  this machine. Read-only binds don't stop a process connecting to a socket, so these are covered. */
+const SESSION_MASKS = [
+  ...(existsSync('/run/user') ? ['--tmpfs', '/run/user'] : []),
+  ...['/run/docker.sock', '/run/podman/podman.sock'].filter((f) => existsSync(f)).flatMap((f) => ['--ro-bind', '/dev/null', f]),
+];
 /**
  * Is the bubblewrap sandbox usable? A success is kept; a failure is checked again after
  * BWRAP_RETRY_MS. A probe that failed once (it timed out while the machine was still busy starting
@@ -510,10 +559,16 @@ const RO_SUB: Record<string, RegExp> = {
   docker: /^(ps|images|logs|inspect|version|info)\b/,
 };
 const RO_DENY: Record<string, RegExp> = {
-  sed: /(^|\s)(-i|--in-place)/,
+  // -i in any short-option cluster (-Ei), and the script's w/W (write a file) and e (run a command).
+  sed: /(^|\s)(-[a-zA-Z]*i|--in-place)|[/;'"\s}][wWe]\s|\/[a-zA-Z0-9]*[we]['"\s;]/,
   find: /\s-(delete|exec|execdir|ok|okdir|fprint\S*|fls)\b/,
-  curl: /(^|\s)(-o|-O|--output|--remote-name|-T|--upload-file|-d|--data\S*|-F|--form|-X\s*(?!GET)\S+|--request\s+(?!GET)\S+)\b/,
-  awk: /system\s*\(|\|\s*"|print[^;]*>/,
+  curl: /(^|\s)(-[a-zA-Z]*[oOTdFcD]|--output|--remote-name\S*|--upload-file|--data\S*|--form\S*|--json|--cookie-jar|--dump-header|--trace\S*|--stderr|--etag-save|--hsts|--alt-svc|--libcurl|-[a-zA-Z]*X\s*(?!GET\b)\S+|--request\s+(?!GET\b)\S+)/,
+  sort: /(^|\s)(-[a-zA-Z]*o|--output)/,
+  tree: /(^|\s)-[a-zA-Z]*o\b/,
+  // uniq IN OUT writes OUT.
+  uniq: /^(?:-\S+\s+)*[^-\s]\S*\s+[^-\s|]/,
+  git: /(^|\s)--output\b/,
+  awk: /system\s*\(|\|\s*"|print[^;]*>|(^|\s)-i\s*inplace|--inplace/,
   journalctl: /--(vacuum|rotate|flush|relinquish)/,
   ip: /\b(add|del|delete|set|flush|change|replace|append)\b/,
   date: /(^|\s)(-s|--set)\b/,
@@ -592,9 +647,11 @@ export function runCommand(env: ToolEnv, command: string, timeoutS = 60): Promis
     ? { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: process.env.LANG ?? 'C.UTF-8', TERM: 'dumb', HOME: env.root }
     : { ...process.env, TERM: 'dumb', HOME: home };
   // Sandbox: whole filesystem read-only, $HOME replaced by an empty tmpfs (no keys, configs, other projects),
-  // the workspace mounted back read-write, and no network unless the node config allows it.
+  // the user's session sockets hidden (a socket on a read-only mount still connects), the workspace
+  // mounted back read-write, and no network unless the node config allows it.
   const [cmd, args] = sandbox
     ? [bubblewrap, ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--tmpfs', home,
+        ...SESSION_MASKS,
         '--bind', env.root, env.root, '--chdir', env.root, '--unshare-pid', '--die-with-parent', '--new-session',
         ...(env.gitMetadataFd === undefined ? [] : ['--ro-bind-fd', '3', '/tmp/ankr-git']),
         ...(env.commandNetwork ? [] : ['--unshare-net']),
@@ -615,7 +672,17 @@ export function runCommand(env: ToolEnv, command: string, timeoutS = 60): Promis
     const kill = () => { if (p.pid) try { process.kill(-p.pid, 'SIGKILL'); } catch { /* gone */ } };
     const timer = setTimeout(() => { kill(); receive(`\n[killed after ${timeout / 1000}s]`); }, timeout);
     env.signal.addEventListener('abort', kill, { once: true });
+    // A command that backgrounds something (`server &`) exits while its child still holds the output
+    // pipes, and 'close' would wait for the timeout. Half a second after the shell exits, whatever it
+    // left running is stopped: long-running work belongs in start_process.
+    let closed = false;
+    if (!env.interactive) p.on('exit', () => setTimeout(() => {
+      if (closed) return;
+      receive('\n[the command left processes running in the background; they were stopped. Use start_process for a server or watcher.]');
+      kill();
+    }, 500).unref());
     p.on('close', (code) => {
+      closed = true;
       clearTimeout(timer);
       env.signal.removeEventListener('abort', kill);
       // Long output is saved to a file by the caller (offloadResult), not cut here.

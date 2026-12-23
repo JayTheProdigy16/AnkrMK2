@@ -1,5 +1,5 @@
 // Read-only access to a workspace for the UI's artifacts pane.
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { extname, join, relative } from 'node:path';
 import type { FileContent, FileEntry } from './types.ts';
 import { inside } from './tools.ts';
@@ -20,8 +20,9 @@ export async function listWorkspace(root: string): Promise<FileEntry[]> {
       const full = join(dir, e.name);
       if (e.isDirectory()) { if (depth < 6) await walk(full, depth + 1); }
       else if (e.isFile()) {
-        const st = await stat(full);
-        out.push({ path: relative(root, full), size: st.size, mtime: st.mtimeMs });
+        // A file that went away between the listing and now (a temp file) is left out, not an error.
+        const st = await stat(full).catch(() => null);
+        if (st) out.push({ path: relative(root, full), size: st.size, mtime: st.mtimeMs });
       }
     }
   };
@@ -38,9 +39,15 @@ export async function readWorkspaceFile(root: string, path: string): Promise<Fil
     if (st.size > MAX_IMAGE) return { path, size: st.size, mime: IMAGE[ext] };
     return { path, size: st.size, mime: IMAGE[ext], dataUrl: `data:${IMAGE[ext]};base64,${(await readFile(full)).toString('base64')}` };
   }
-  const buf = await readFile(full);
-  const head = buf.subarray(0, MAX_TEXT);
+  // Only the part that is shown is read (a log can be gigabytes).
+  const file = await open(full, 'r');
+  let head: Buffer;
+  try {
+    const buf = Buffer.alloc(Math.min(st.size, MAX_TEXT));
+    const { bytesRead } = await file.read(buf, 0, buf.length, 0);
+    head = buf.subarray(0, bytesRead);
+  } finally { await file.close(); }
   // NUL bytes in the first few KB: treat as binary.
   if (head.subarray(0, 8192).includes(0)) return { path, size: st.size, mime: 'application/octet-stream' };
-  return { path, size: st.size, mime: 'text/plain', text: head.toString('utf8'), truncated: buf.length > MAX_TEXT };
+  return { path, size: st.size, mime: 'text/plain', text: head.toString('utf8'), truncated: st.size > MAX_TEXT };
 }

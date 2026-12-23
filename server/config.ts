@@ -79,6 +79,8 @@ export interface NodeConfig {
   /** External coding agents the orchestrator can hand work to: { claude: {...}, codex: {...} } (see workers.ts). */
   workers?: Record<string, import('./workers.ts').WorkerConfig>;
   /** This node owns a desktop (its display): real windows in Agentic Mode, through Cua Driver (see desktop.ts). */
+  /** Speech: whisper-server's address and language for dictation and the transcribe tool (see voice.ts). */
+  voice?: import('./voice.ts').VoiceConfig;
   desktop?: import('./types.ts').DesktopConfig & {
     /** Let UIs connected from other machines (with the token) see and move this desktop's windows. Default false. */
     remote?: boolean;
@@ -163,7 +165,11 @@ export function loadConfig(): NodeConfig {
 
 export function saveConfig(patch: Partial<NodeConfig>) {
   let cur: Partial<NodeConfig> = {};
-  try { cur = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')); } catch { /* new file */ }
+  // Only a missing file is a new one. A file that does not parse (a stray comma while the user edits
+  // it) must not be replaced by the patch alone: that would drop engines, tokens and keys.
+  try { cur = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`${CONFIG_PATH} could not be read, so it was left as it is: ${(e as Error).message}`);
+  }
   mkdirSync(dirname(CONFIG_PATH), { recursive: true });
   // Atomic: a crash mid-write must not leave a half file the node can't start from.
   const tmp = `${CONFIG_PATH}.tmp-${process.pid}`;

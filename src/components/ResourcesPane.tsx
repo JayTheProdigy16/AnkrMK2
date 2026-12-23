@@ -1,3 +1,4 @@
+import { setVoiceSettings, speaker, useSpeechVoices, useVoiceSettings } from '../lib/voice';
 import { Fragment, useState } from 'react';
 import { useDispatch, type Pane } from '../lib/store';
 import { useNodes, addNode, removeNode, setPolicy, type NodeConn } from '../lib/nodes';
@@ -47,6 +48,7 @@ export function ResourcesPane({ pane, parentTitle, focused, maximized }: Props) 
       <div className="res-body">
         {nodes.map((n) => <NodeView key={n.id} n={n} />)}
         <AddNode />
+        <VoiceSettingsView />
       </div>
     </section>
   );
@@ -235,12 +237,39 @@ function PolicyView({ nodeId, p }: { nodeId: string; p: Policy }) {
   );
 }
 
+/** This window's voice: replies read aloud, and with which of the machine's voices. */
+function VoiceSettingsView() {
+  const v = useVoiceSettings();
+  const voices = useSpeechVoices();
+  return (
+    <div className="res-voice">
+      <div className="side-label">Voice</div>
+      <label className="res-check"><input type="checkbox" checked={v.speakReplies} onChange={(e) => setVoiceSettings({ speakReplies: e.target.checked })} /> Read replies aloud</label>
+      <div className="res-add-row">
+        <select value={v.replyVoice} onChange={(e) => setVoiceSettings({ replyVoice: e.target.value })} aria-label="Reply voice">
+          <option value="">System voice</option>
+          {voices.map((x) => <option key={x.voiceURI} value={x.voiceURI}>{x.name} ({x.lang}){x.localService ? '' : ' · online'}</option>)}
+        </select>
+        <button className="btn sm" type="button" onClick={() => speaker.say('This is how replies will sound.')}>Test</button>
+      </div>
+      <div className="res-dim">Dictation: the mic in a chat's composer, or hold Ctrl+Shift+Space. It uses the node's Whisper server (whisper-server on port 8178, or WHISPER_URL).</div>
+    </div>
+  );
+}
+
 function AddNode() {
   const [url, setUrl] = useState('');
   const [token, setToken] = useState('');
+  const [error, setError] = useState('');
   return (
-    <form className="res-add" onSubmit={(e) => { e.preventDefault(); if (url.trim()) { addNode(url, token); setUrl(''); setToken(''); } }}>
-      <div className="side-label">Add node</div>
+    <form className="res-add" onSubmit={(e) => {
+      e.preventDefault();
+      if (!url.trim()) return;
+      const err = addNode(url, token);
+      setError(err ?? '');
+      if (!err) { setUrl(''); setToken(''); }
+    }}>
+      <div className="side-label">Add node{error && <span className="res-add-error"> · {error}</span>}</div>
       <div className="res-add-row">
         <input placeholder="http://workstation:7420" value={url} onChange={(e) => setUrl(e.target.value)} />
         <input placeholder="token" type="password" value={token} onChange={(e) => setToken(e.target.value)} />

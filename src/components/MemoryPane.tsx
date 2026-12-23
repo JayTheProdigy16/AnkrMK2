@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MemoryChange } from '../../server/types';
 import { useDispatch, type Pane } from '../lib/store';
-import { changeMemory, memoryOp, useNodes } from '../lib/nodes';
+import { changeMemory, getNodes, memoryOp, useNodeValue } from '../lib/nodes';
 import { discardMemoryDraft, memoryDrafts, originalText, type MemoryDraft } from '../lib/memoryDraft';
 import { md } from '../lib/markdown';
 import { PaneHeader } from './PaneHeader';
@@ -29,12 +29,12 @@ function notePath(title: string) {
 
 export function MemoryPane({ pane, parentTitle, focused, maximized, wsNode }: Props) {
   const d = useDispatch();
-  const nodes = useNodes();
   const [draft, setDraft] = useState(() => memoryDrafts.get(pane.id));
   // Never send an edit to a fallback node if the original connection goes away.
-  const [nodeId] = useState(() => draft?.node ?? wsNode ?? nodes.find(n => n.id === 'local')?.id ?? nodes[0]?.id ?? 'local');
-  const node = nodes.find(n => n.id === nodeId);
-  const online = node?.state === 'online';
+  const [nodeId] = useState(() => { const nodes = getNodes(); return draft?.node ?? wsNode ?? nodes.find(n => n.id === 'local')?.id ?? nodes[0]?.id ?? 'local'; });
+  // Only what the pane shows of its node, so the stats ticks don't re-render it (and its Markdown).
+  const online = useNodeValue((nodes) => nodes.find(n => n.id === nodeId)?.state === 'online');
+  const nodeName = useNodeValue((nodes) => nodes.find(n => n.id === nodeId)?.name);
   const [list, setList] = useState<Listing>();
   const [tab, setTab] = useState<'files' | 'versions'>('files');
   const [path, setPath] = useState(draft?.original !== undefined ? draft.path : 'USER.md');
@@ -160,7 +160,7 @@ export function MemoryPane({ pane, parentTitle, focused, maximized, wsNode }: Pr
         if (e.key === 'Escape') { e.preventDefault(); cancel(); }
       }}>
       <PaneHeader pane={pane} parentTitle={parentTitle} maximized={maximized}>
-        <span className="model">{node?.name || nodeId} · {files.length} files</span>
+        <span className="model">{nodeName || nodeId} · {files.length} files</span>
       </PaneHeader>
       <div className={'art-body' + (draft ? ' editing' : '')}>
         <div className="mem-nav">

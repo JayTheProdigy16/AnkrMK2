@@ -9,6 +9,7 @@ import http from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+const { waitFor } = await import('../server/wait.ts');
 const S = new URL('../server/', import.meta.url).pathname;
 const { EngineRegistry, PROBE_TIMEOUT_MS, PROBE_DOWN_AFTER, wireMessages } = await import(S + 'engines.ts');
 const { Scheduler, LAST_TURN_MS } = await import(S + 'scheduler.ts');
@@ -207,7 +208,7 @@ const base = mkdtempSync(join(tmpdir(), 'ankr-harness-'));
 const opts = (delegation) => ({ workspaceRoot: delegation ? join(base, delegation, 'ws') : join(base, 'ws'), searxng: 'http://127.0.0.1:9', memory: { archive: false, dream: false }, ...(delegation ? { delegation } : {}), schedules: false, heartbeatMin: 0, engines: () => reg.statuses() });
 const adaptive = new Agents(scheduler, opts());
 const strict = new Agents(scheduler, opts('strict'));
-for (let i = 0; i < 30 && reg.get('nf').status.state !== 'up'; i++) await sleep(100);
+await waitFor(() => reg.get('nf').status.state === 'up', { timeoutMs: 3000 });
 
 let runN = 0;
 function run(message, script, { ag = adaptive, thread, workspace = 'w', deadline } = {}) {

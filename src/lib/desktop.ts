@@ -5,7 +5,7 @@
  */
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { DesktopWindow } from '../../server/types';
-import { desktopNode, desktopRequest, useNodes } from './nodes';
+import { desktopNode, desktopRequest, useNodeValue } from './nodes';
 
 /** The Electron shell's bridge (desktop/preload.cjs); absent in a browser tab. */
 export interface AnkrShell {
@@ -20,8 +20,7 @@ export const shell = (): AnkrShell | undefined => window.ankrShell;
 
 /** True when a node offers this screen's desktop. */
 export function useHasDesktop() {
-  useNodes();
-  return !!desktopNode();
+  return useNodeValue(() => !!desktopNode());
 }
 
 /** The desktop's windows, refreshed while `active` and the page is visible. */
@@ -74,17 +73,22 @@ let backdrop: string | undefined;
 const backdropListeners = new Set<() => void>();
 export const useBackdrop = () => useSyncExternalStore((l) => { backdropListeners.add(l); return () => backdropListeners.delete(l); }, () => backdrop);
 
+/** The mode asked for last: picturing the screen takes a moment, and the user may have left again. */
+let wanted: 'agentic' | 'desktop' = 'desktop';
+
 /** Agentic Mode is coming: picture the screen first (once), then let the shell cover it. */
 export async function enterAgentic() {
+  wanted = 'agentic';
   if (desktopNode()) {
     const r = await desktopRequest('screen', { max: 1280 }, 4000);
     if (r.image) { backdrop = r.image; backdropListeners.forEach((l) => l()); }
   }
-  shell()?.setMode('agentic');
+  if (wanted === 'agentic') shell()?.setMode('agentic');
 }
 
 /** Agentic Mode is going: windows put on the stage get their own frames back, and the shell gives the screen back. */
 export async function leaveAgentic() {
+  wanted = 'desktop';
   shell()?.setMode('desktop');
   if (desktopNode()) await desktopRequest('restore');
 }

@@ -1,3 +1,4 @@
+import { DictationLine, MicButton, useDictation } from './Dictation';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, uid, isBusy, type Pane, type Message, type Question } from '../lib/store';
 import { answerQuestion, useConnected } from '../lib/nodes';
@@ -106,6 +107,13 @@ export function ChatPane({ pane, parentTitle, parentBusy, focused, maximized, ws
     setDismissed(false);
     d({ type: 'patchPane', id: pane.id, patch: { draft: value } });
   };
+  // Dictation: each finished utterance is added to what is in the composer (never sent by itself).
+  const appendSpoken = (text: string) => {
+    const cur = question ? reply.text : pane.draft;
+    const next = cur.trim() ? `${cur.replace(/\s*$/, '')} ${text}` : text;
+    if (question) editAnswer({ text: next }); else draft(next);
+  };
+  const dictation = useDictation(pane.node, appendSpoken, focused && !finishedWorker);
   const insert = (cmd: string) => {
     draft(cmd + ' ' + pane.draft.replace(/^\/[^\s]*\s*/, ''));
     input.current?.focus();
@@ -212,6 +220,7 @@ export function ChatPane({ pane, parentTitle, parentBusy, focused, maximized, ws
           <button onClick={() => promoteWorker(d, pane, report)}>New chat from report</button>
         </>}
       </div> : <div className="composer">
+        <DictationLine s={dictation} />
         {suggestions.length > 0 && (
           <div className="suggest">
             {suggestions.map((s, i) => (
@@ -235,7 +244,8 @@ export function ChatPane({ pane, parentTitle, parentBusy, focused, maximized, ws
           onFocus={() => !focused && d({ type: 'focus', id: pane.id })}
         />
         {!question && !pane.draft && !busy && <button className="slash-trigger" title="Commands (/)" onClick={() => { draft('/'); input.current?.focus(); }}>/</button>}
-        {busy && pane.runId && <button className="send stop" onClick={() => stop(pane)} title="Stop this agent and its subagents"><span className="stop-sq" /></button>}
+        <MicButton s={dictation} />
+        {busy && pane.runId && <button className="send stop" onClick={() => stop(pane, d)} title="Stop this agent and its subagents"><span className="stop-sq" /></button>}
         {question ? <button className="btn primary answer-send" onMouseDown={e => e.preventDefault()} onClick={send}
           disabled={answering || (!value.trim() && !reply.choices.length)} title="Submit answer (Enter)">
           {reply.choices.length ? 'Submit (' + reply.choices.length + ')' : 'Answer'}

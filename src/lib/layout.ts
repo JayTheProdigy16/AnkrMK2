@@ -131,11 +131,6 @@ export function rebalance(node: Layout, weight: Weight): Layout {
   return { ...node, a, b, weighted: wa !== left.length || wb !== right.length, ratio: wa + wb > 0 ? wa / (wa + wb) : 0.5 };
 }
 
-export function insertAt(node: Layout, target: string, insert: Layout, dir: Dir): Layout {
-  if (node.t === 'leaf') return node.pane === target ? { t: 'split', id: sid(), dir, ratio: 0.5, a: node, b: insert } : node;
-  return { ...node, a: insertAt(node.a, target, insert, dir), b: insertAt(node.b, target, insert, dir) };
-}
-
 export function removePane(node: Layout, pane: string): Layout | null {
   if (node.t === 'leaf') return node.pane === pane ? null : node;
   const a = removePane(node.a, pane);

@@ -59,7 +59,9 @@ export class HostMonitor {
     }
   }
 
+  private stopped = false;
   stop() {
+    this.stopped = true;
     this.timers.forEach(clearInterval);
     this.nvProc?.kill();
   }
@@ -104,7 +106,10 @@ export class HostMonitor {
     });
     p.on('exit', () => {
       this.nvProc = null;
-      setTimeout(() => this.streamNvidia(), 5000); // driver reload, transient failure: retry
+      // Its last figures are not current any more (a stale 70% would mark the GPU busy for good).
+      this.nv.clear();
+      this.nvProcs = new Map();
+      if (!this.stopped) setTimeout(() => this.streamNvidia(), 5000).unref(); // driver reload, transient failure: retry
     });
     p.on('error', () => {});
   }

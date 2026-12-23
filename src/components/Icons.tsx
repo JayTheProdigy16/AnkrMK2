@@ -36,5 +36,4 @@ export const Globe = (p: P) => (<svg {...base(p)}><circle cx="12" cy="12" r="9"/
 export const Clock = (p: P) => (<svg {...base(p)}><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>);
 export const Monitor = (p: P) => (<svg {...base(p)}><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>);
 export const Ring = (p: P) => (<svg {...base(p)}><circle cx="12" cy="12" r="7.5" strokeWidth={2.6}/></svg>);
-export const Lock = (p: P) => (<svg {...base(p)}><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>);
 export const Back = (p: P) => (<svg {...base(p)}><path d="M5 12h14M5 12l5-5M5 12l5 5"/></svg>);

@@ -11,7 +11,7 @@
 import { pidForPort, withDescendants, engineListeners } from './procs.ts';
 import type { EngineConfig, EngineKind, EngineStatus, Priority, ChatRequest, Turn } from './types.ts';
 import { TagSplitter, rejectsTools, toPromptMessages } from './prompttools.ts';
-import { hasImages, wireImages, withoutImages } from './images.ts';
+import { hasImages, wireImages } from './images.ts';
 import type { HostMonitor } from './host.ts';
 import { Throughput } from './throughput.ts';
 import { CounterRates, Prom, RateHistory, StateStream, basaltPromCounters, basaltTelemetry, ninferTelemetry } from './enginetelemetry.ts';
@@ -151,7 +151,6 @@ class Engine {
   private pidCheckedAt = 0;
   private tokenLog: { t: number; n: number }[] = [];
   /** Last engine-reported decode counter, for engine-wide tok/s (all clients, not just Ankr). */
-  private decodeCounter: { t: number; n: number } | null = null;
   private engineTps: number | null = null;
   /** Describe tools in the prompt instead of sending `tools` (no tool-call parser on the server). */
   promptTools: boolean;
@@ -234,7 +233,10 @@ class Engine {
   }
 
   countTokens(n: number) {
-    this.tokenLog.push({ t: Date.now(), n });
+    const now = Date.now();
+    this.tokenLog.push({ t: now, n });
+    // Pruned here too: engines that report their own rate never call tps(), and this is called per delta.
+    while (this.tokenLog[0].t < now - 5000) this.tokenLog.shift();
   }
 
   /**
@@ -340,6 +342,8 @@ class Engine {
       if (!this.cfg.kind || this.cfg.kind === 'auto') this.kind = null;
       this.close();
       this.counterRates.reset();
+      // A rate the engine reported is gone with it (another server may take the port).
+      this.engineTps = null;
     } else this.probeFails = 0;
 
     if (s.state === 'up' && this.cooling()) s.note = `paused ${Math.ceil((this.coolUntil - Date.now()) / 1000)}s after repeated failed requests`;
@@ -442,14 +446,6 @@ class Engine {
         const kvTokens = j.capacity?.kv_capacity_tokens;
         s.kv = pages ? (j.occupancy?.device_main_kv_pages ?? 0) / pages
           : kvTokens ? (j.occupancy?.device_main_kv_tokens ?? 0) / kvTokens : undefined;
-        const committed = j.counters?.committed_decode_tokens;
-        if (typeof committed === 'number') {
-          const now = Date.now();
-          if (this.decodeCounter && committed >= this.decodeCounter.n && now > this.decodeCounter.t) {
-            this.engineTps = Math.round(((committed - this.decodeCounter.n) * 1000) / (now - this.decodeCounter.t));
-          }
-          this.decodeCounter = { t: now, n: committed };
-        }
         if (!s.version) s.version = (await get(`${u}/health`, k))?.json?.version;
         // Telemetry: live rates from /v1/load's counters; scheduler and queue from /stats; GPUs and
         // request, draft and prefix-cache counters from Prometheus /metrics (when the build serves them).
@@ -626,11 +622,15 @@ class Engine {
   }
 
   private visionFor?: { model: string | undefined; at: number; yes: boolean };
-  /** reasoning_effort values the model lists (/v1/models reasoning.supported_efforts); asked with vision(). */
+  /** reasoning_effort values the model lists (/v1/models reasoning.supported_efforts); asked with modelInfo(). */
   private efforts: string[] = [];
   /** Whether this engine's model takes pictures: configured, or asked of the server (cached per model). */
   async vision(): Promise<boolean> {
-    if (this.cfg.vision !== undefined) return this.cfg.vision;
+    const yes = await this.modelInfo();
+    return this.cfg.vision ?? yes;
+  }
+  /** What the server says of its model (pictures, efforts), asked once per model and every 10 minutes. */
+  private async modelInfo(): Promise<boolean> {
     const v = this.visionFor;
     if (v && v.model === this.status.model && Date.now() - v.at < 600_000) return v.yes;
     const u = this.cfg.url, k = this.key;
@@ -650,7 +650,7 @@ class Engine {
     const label = this.status.label;
     const pictures = req.messages.some((m) => m.role === 'tool' && (hasImages(m.content) || m.content.includes('⟦tree⟧')));
     const sees = pictures && !this.promptTools && await this.vision();
-    if (req.effort && !this.visionFor) await this.vision();
+    if (req.effort && this.visionFor?.model !== this.status.model) await this.modelInfo();
     const effort = req.effort && req.thinking !== 'off' && this.efforts.includes(req.effort) ? req.effort : undefined;
     const withTools = !!req.tools?.length;
     const prompted = withTools && this.promptTools;
@@ -696,7 +696,7 @@ class Engine {
         signal: AbortSignal.any([signal, stall.signal]),
         headers: { 'Content-Type': 'application/json', ...(this.key ? { Authorization: `Bearer ${this.key}` } : {}) },
         body: JSON.stringify({
-          model: this.status.model, messages: prompted ? toPromptMessages(pictures ? req.messages.map((m) => m.role === 'tool' ? { ...m, content: withoutImages(m.content, '[screenshot not shown]') } : m) : req.messages, req.tools!)
+          model: this.status.model, messages: prompted ? toPromptMessages(pictures ? wireImages(req.messages, false) : req.messages, req.tools!)
             : pictures ? wireImages(wireMessages(req.messages, this.status.kind) as any[], sees) : wireMessages(req.messages, this.status.kind), stream: true,
           max_tokens: req.maxTokens ?? 4096, temperature: req.temperature ?? 0.7,
           ...(withTools && !prompted ? { tools: req.tools, tool_choice: 'auto' } : {}),
@@ -868,6 +868,15 @@ export interface ChatDelta {
   finish?: string;
 }
 
+/** The port of an engine on this machine (the ports discovery would find it on), or undefined. */
+function localPort(url: string): number | undefined {
+  try {
+    const u = new URL(url);
+    if (!/^(127\.\d+\.\d+\.\d+|localhost|\[::1\]|0\.0\.0\.0)$/.test(u.hostname)) return undefined;
+    return Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+  } catch { return undefined; }
+}
+
 export class EngineRegistry {
   engines = new Map<string, Engine>();
   private scanPorts: number[];
@@ -879,9 +888,9 @@ export class EngineRegistry {
   constructor(configured: EngineConfig[], scanPorts: number[], host: HostMonitor) {
     this.host = host;
     for (const c of configured) this.engines.set(c.id, new Engine(c));
-    const taken = new Set(configured.map((c) => { try { return Number(new URL(c.url).port); } catch { return 0; } }));
-    this.scanPorts = scanPorts.filter((p) => !taken.has(p));
-    this.excludePorts = taken;
+    // Ports of configured local engines are not scanned (while they stay configured).
+    this.scanPorts = scanPorts;
+    this.excludePorts = new Set(configured.flatMap((c) => localPort(c.url) ?? []));
   }
 
   /**
@@ -905,8 +914,12 @@ export class EngineRegistry {
       changes.push(`${cur ? 'updated' : 'added'} ${c.id} (${norm.url})`);
       void e.probe(this.host);
     }
-    const taken = new Set(configured.map((c) => { try { return Number(new URL(c.url).port); } catch { return 0; } }));
-    this.excludePorts = taken;
+    this.excludePorts = new Set(configured.flatMap((c) => localPort(c.url) ?? []));
+    // A server that was found by scanning and is now configured would otherwise be there twice.
+    for (const [id, e] of this.engines) {
+      const port = e.cfg.discovered ? localPort(e.cfg.url) : undefined;
+      if (port !== undefined && this.excludePorts.has(port)) { e.close(); this.engines.delete(id); }
+    }
     return changes.length ? changes.join(', ') : null;
   }
 
@@ -927,40 +940,57 @@ export class EngineRegistry {
   list() { return [...this.engines.values()]; }
   statuses(): EngineStatus[] { return this.list().map((e) => e.status); }
 
-  private polling = false;
-  private async pollAll() {
-    // A slow engine can make a poll outlast the interval: never run two at once.
-    if (this.polling) return;
-    this.polling = true;
-    try { await this.pollOnce(); } finally { this.polling = false; }
-  }
-
-  private async pollOnce() {
-    await Promise.all(this.list().map((e) => e.probe(this.host)));
-    // Forget discovered engines that have been gone for a minute.
+  /** Engines with a probe in flight: a slow one (a remote engine timing out) is not probed twice
+   *  at once, and does not hold back the others' figures. */
+  private probing = new Set<Engine>();
+  private pollAll() {
     for (const e of this.list()) {
-      if (e.cfg.discovered && e.downSince && Date.now() - e.downSince > 60_000) { e.close(); this.engines.delete(e.cfg.id); }
+      if (this.probing.has(e)) continue;
+      this.probing.add(e);
+      void e.probe(this.host).catch((err) => console.error(`[ankrd] probe ${e.cfg.id}: ${(err as Error).message}`)).finally(() => {
+        this.probing.delete(e);
+        // Forget a discovered engine that has been gone for a minute.
+        if (e.cfg.discovered && e.downSince && Date.now() - e.downSince > 60_000 && this.engines.get(e.cfg.id) === e) { e.close(); this.engines.delete(e.cfg.id); }
+        this.host.enginePids = new Map(this.list().flatMap((x) => x.status.pids.map((pid) => [pid, x.status.id] as [number, string])));
+      });
     }
-    this.host.enginePids = new Map(this.list().flatMap((e) => e.status.pids.map((p) => [p, e.status.id] as [number, string])));
   }
 
+  private discovering = false;
+  /** Ports that answered as something other than an engine (a dev server), and until when that holds. */
+  private notEngine = new Map<number, number>();
   /** Probe local ports for anything that answers like an inference server. */
   private async discover() {
+    // A pass can outlast the interval (slow non-engine servers): never two at once.
+    if (this.discovering) return;
+    this.discovering = true;
+    try { await this.discoverOnce(); } finally { this.discovering = false; }
+  }
+
+  private async discoverOnce() {
     const known = new Set(this.list().map((e) => e.cfg.url));
     // Fixed ports catch servers we can't see in /proc (containers, other users); process names catch
     // engines started on any port (e.g. NInfer on :8081).
     let byProcess: number[] = [];
     try { byProcess = engineListeners().map((l) => l.port); } catch { /* not Linux */ }
     const ports = [...new Set([...this.scanPorts, ...byProcess])].filter((p) => !this.excludePorts.has(p));
+    const now = Date.now();
     await Promise.all(ports.map(async (port) => {
       const url = `http://127.0.0.1:${port}`;
-      if (known.has(url)) return;
+      if (known.has(url) || (this.notEngine.get(port) ?? 0) > now) return;
       const e = new Engine({ id: `local-${port}`, url, discovered: true });
+      const t0 = Date.now();
       await e.probe(this.host);
-      if (e.status.state !== 'down') {
+      if (e.status.state !== 'down' && !this.engines.has(e.cfg.id) && !this.excludePorts.has(port)) {
         e.status.label = `${e.status.kind} :${port}`;
         e.cfg.label = e.status.label;
         this.engines.set(e.cfg.id, e);
+        this.notEngine.delete(port);
+      } else {
+        e.close();
+        // Slow to say it is not an engine (a dev server that takes its time): ask again in 5 minutes,
+        // not every 15 s. A refused port answers at once and is asked every pass (an engine may start).
+        if (e.status.state === 'down' && !byProcess.includes(port) && Date.now() - t0 > 1000) this.notEngine.set(port, Date.now() + 300_000);
       }
     }));
   }

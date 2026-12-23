@@ -34,7 +34,8 @@ async function post(url: string, body: string, headers: Record<string, string>) 
 /** A desktop popup through the session's notification service (works on KDE, GNOME, …). */
 function desktop(n: Notice): Promise<void> {
   return new Promise((resolve, reject) => {
-    execFile('busctl', ['--user', 'call', 'org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications', 'Notify',
+    // '--': a body or title starting with '-' (a markdown bullet) must not be read as an option.
+    execFile('busctl', ['--user', 'call', '--', 'org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications', 'Notify',
       'susssasa{sv}i', 'Ankr', '0', '', n.title, n.body.slice(0, 400), '0', '0', n.urgent ? '0' : '10000'],
     { timeout: TIMEOUT_MS }, (e) => (e ? reject(e) : resolve()));
   });

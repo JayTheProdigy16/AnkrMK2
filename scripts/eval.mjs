@@ -136,12 +136,17 @@ function runTask(ws, task) {
 }
 
 const ws = new WebSocket(NODE);
+// A node that is down or refuses the token ends the eval with a message, instead of a wait forever.
+const gone = (what) => () => { console.error(`eval: ${what} (${NODE}). Is the node running, and is ANKR_TOKEN right?`); process.exit(1); };
+ws.onerror = gone('could not connect');
+ws.onclose = gone('the node closed the connection');
 await new Promise((res) => { ws.onopen = res; });
 ws.send(JSON.stringify({ t: 'hello', token: process.env.ANKR_TOKEN }));
 await new Promise((res) => ws.addEventListener('message', function ready(m) { if (JSON.parse(m.data).t === 'ready') { ws.removeEventListener('message', ready); res(); } }));
 
 const tasks = TASKS.filter((t) => !FILTER || FILTER.split(',').includes(t.id));
 const results = await Promise.all(tasks.map((t) => runTask(ws, t)));
+ws.onclose = null;
 ws.close();
 
 let pass = 0, total = 0;

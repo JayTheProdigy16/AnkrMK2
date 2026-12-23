@@ -100,3 +100,5 @@ assert.equal(chat.messages.length, 1, 'the replay continues the existing reply')
 assert.equal(chat.messages[0].text, 'first second');
 assert.equal(chat.messages[0].streaming, false);
 console.log('ok chat reload replays buffered tokens in order and restores pending pane layout');
+// The node copy of the state is pushed on a 30 s timer; the test is done before it fires.
+process.exit(0);

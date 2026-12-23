@@ -41,14 +41,22 @@ const ping = () => new Promise((resolve) => {
   req.on('timeout', () => { req.destroy(); resolve(false); });
 });
 
+/** The node this app started, while it runs: a slow start is waited for, not started a second time. */
+let started = null;
 async function ensureNode() {
   if (await ping()) return true;
+  if (started && started.exitCode === null && started.signalCode === null) {
+    for (let i = 0; i < 60; i++) { await new Promise((r) => setTimeout(r, 250)); if (await ping()) return true; }
+    return false;
+  }
   const pinned = path.join(__dirname, '.node', 'bin', 'node');
   const node = fs.existsSync(pinned) ? pinned : 'node';
   const logDir = HOME;
   fs.mkdirSync(logDir, { recursive: true });
   const log = fs.openSync(path.join(logDir, 'ankrd.log'), 'a');
-  spawn(node, ['dist-node/ankrd.mjs'], { cwd: ROOT, detached: true, stdio: ['ignore', log, log] }).unref();
+  started = spawn(node, ['dist-node/ankrd.mjs'], { cwd: ROOT, detached: true, stdio: ['ignore', log, log] });
+  started.unref();
+  fs.closeSync(log);
   for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 250));
     if (await ping()) return true;
@@ -148,7 +156,10 @@ function createWindow() {
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e, url) => {
-    if (!url.startsWith(ORIGIN)) { e.preventDefault(); if (/^https?:/i.test(url)) shell.openExternal(url); }
+    // By origin, not by prefix: "http://127.0.0.1:74201" starts with "http://127.0.0.1:7420".
+    let same = false;
+    try { same = new URL(url).origin === ORIGIN; } catch { /* not a URL */ }
+    if (!same) { e.preventDefault(); if (/^https?:/i.test(url)) shell.openExternal(url); }
   });
 
   let t;

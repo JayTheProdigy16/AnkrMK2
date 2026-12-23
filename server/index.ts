@@ -15,13 +15,13 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { hostname, platform } from 'node:os';
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { loadConfig, saveConfig, isLoopback, ANKR_HOME, CONFIG_PATH } from './config.ts';
-import { closeSync, existsSync, openSync, readFileSync, renameSync, statSync, watchFile, writeFileSync } from 'node:fs';
+import { loadConfig, saveConfig, isLoopback, ANKR_HOME, CONFIG_PATH, DEFAULT_POLICY } from './config.ts';
+import { closeSync, existsSync, openSync, readFileSync, renameSync, statSync, watch, watchFile, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { dirname, extname, join, normalize, sep } from 'node:path';
+import { basename, dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { HostMonitor } from './host.ts';
 import { EngineRegistry } from './engines.ts';
 import { Scheduler } from './scheduler.ts';
@@ -29,9 +29,9 @@ import { Agents } from './agents.ts';
 import { listWorkspace, readWorkspaceFile } from './workspace.ts';
 import { notify } from './notify.ts';
 import { nodeSearch } from './websearch.ts';
-import { randomBytes } from 'node:crypto';
 import { Desktop, setNodeDesktop } from './desktop.ts';
-import type { ChatEvent, ChatRequest, ClientMsg, HostInfo, Policy, ServerMsg, Snapshot } from './types.ts';
+import { transcribe, whisperUp, whisperUrl } from './voice.ts';
+import type { ChatEvent, ChatRequest, ClientMsg, HostInfo, Policy, RunEvent, ServerMsg, Snapshot } from './types.ts';
 
 const VERSION = '0.1.0';
 const cfg = loadConfig();
@@ -47,8 +47,15 @@ if (!cfg.triggers?.token) {
 }
 
 /** Connected UIs. Declared before the agents, whose scheduler broadcasts as soon as it loads. */
-const sessions = new Set<(m: ServerMsg) => void>();
-function broadcast(m: ServerMsg) { for (const send of sessions) send(m); }
+/** Connected, signed-in windows: each one's send, and its socket. */
+const sessions = new Map<(m: ServerMsg) => void, WebSocket>();
+/** To every window, serialized once. Snapshots skip a window that is not keeping up (a half-open
+ *  remote connection would otherwise buffer them until TCP gives up). */
+function broadcast(m: ServerMsg) {
+  if (!sessions.size) return;
+  const text = JSON.stringify(m);
+  for (const ws of sessions.values()) if (ws.readyState === ws.OPEN && (m.t !== 'snap' || ws.bufferedAmount < 1 << 20)) ws.send(text);
+}
 
 /** Fallback mode: a pool (pilot / capable / light) had none of its engines up and another stood in. One urgent alert
  *  per episode (desktop popup even with a window open, plus ntfy / webhook when configured), and one when a pool
@@ -79,7 +86,15 @@ setInterval(() => {
   }
 }, 15_000).unref();
 
+// Whisper for dictation and the transcribe tool: asked at start and every 5 minutes (it is a
+// separate server the user may start or stop; the tool is offered only while it answers).
+let whisper = false;
+const checkWhisper = async () => { const up = await whisperUp(cfg.voice); if (up !== whisper) console.log(`[ankrd] Whisper at ${whisperUrl(cfg.voice)} ${up ? 'answers: dictation and the transcribe tool are on' : 'is not answering'}`); whisper = up; };
+void checkWhisper();
+setInterval(() => void checkWhisper(), 300_000).unref();
+
 const agents = new Agents(scheduler, {
+  voice: { cfg: cfg.voice, up: () => whisper, speak: (r) => { broadcast({ t: 'speak', ...r }); return sessions.size; } },
   performance: cfg.performance, workspaceRoot: cfg.workspaceRoot, searxng: cfg.searxng, search: cfg.search, commandNetwork: cfg.commandNetwork, memory: cfg.memory, delegation: cfg.delegation, sandbox: cfg.sandbox,
   nodeInfo: () => nodeState(), requestRestart: (reason) => requestRestart(reason), workers: cfg.workers,
   heartbeatMin: cfg.heartbeatMin,
@@ -109,8 +124,24 @@ engines.start();
 
 // node.json edited while running (by the user or an agent): apply engines and policy at once, so
 // nobody has to restart the node, least of all an agent running inside it.
-watchFile(CONFIG_PATH, { interval: 2000 }, (cur, prev) => {
-  if (cur.mtimeMs === prev.mtimeMs) return;
+// node.json edits apply live. fs.watch on its folder reports a save at once (the file itself is
+// replaced on every atomic save, which would end a watch on the file); a slow stat poll is the
+// fallback for filesystems without change events. Either way a change is applied once per mtime.
+let configMtime = (() => { try { return statSync(CONFIG_PATH).mtimeMs; } catch { return 0; } })();
+let configTimer: NodeJS.Timeout | undefined;
+const configChanged = () => {
+  clearTimeout(configTimer);
+  configTimer = setTimeout(reloadConfig, 150); // an editor writes in several steps
+};
+try {
+  watch(dirname(CONFIG_PATH), (_ev, name) => { if (!name || name === basename(CONFIG_PATH)) configChanged(); }).on('error', () => {});
+} catch { /* no change events here: the poll below covers it */ }
+watchFile(CONFIG_PATH, { interval: 10_000 }, configChanged);
+function reloadConfig() {
+  let mtime = 0;
+  try { mtime = statSync(CONFIG_PATH).mtimeMs; } catch { return; }
+  if (mtime === configMtime) return;
+  configMtime = mtime;
   try {
     const next = loadConfig();
     const changed = engines.reconfigure(next.engines);
@@ -120,11 +151,11 @@ watchFile(CONFIG_PATH, { interval: 2000 }, (cur, prev) => {
     cfg.hooks = next.hooks;
     cfg.thinking = next.thinking;
     scheduler.tick();
-    console.log(`[ankrd] ${CONFIG_PATH} changed${changed ? `: engines ${changed}` : ''}; engines, policy, routing, thinking and notifications applied (other settings apply on restart)`);
+    console.log(`[ankrd] ${CONFIG_PATH} changed${changed ? `: engines ${changed}` : ''}; engines, policy, routing, thinking, hooks and notifications applied (other settings apply on restart)`);
   } catch (e) {
     console.error(`[ankrd] ${CONFIG_PATH} changed but could not be read: ${(e as Error).message}`);
   }
-});
+}
 
 function refresh() {
   const busyGpus = new Set(engines.statuses().filter((e) => e.slots.busy > 0 || e.tps > 0).flatMap((e) => e.gpus));
@@ -159,7 +190,7 @@ function gate(req: IncomingMessage): string | null {
   return null;
 }
 
-const nodeInfo = () => ({ name: cfg.name, hostname: hostname(), platform: platform(), version: VERSION, ui: uiBuild(), capabilities: ['resources', 'engines', 'chat', 'agents', 'tools', ...(desktop ? ['desktop'] : [])] });
+const nodeInfo = () => ({ name: cfg.name, hostname: hostname(), platform: platform(), version: VERSION, ui: uiBuild(), capabilities: ['resources', 'engines', 'chat', 'agents', 'tools', ...(desktop ? ['desktop'] : []), ...(whisper ? ['transcribe'] : [])] });
 
 /** Which UI build this node serves (its entry script's hashed name), so an open window on an older
  *  build reloads itself after the node is rebuilt and restarted. */
@@ -204,7 +235,13 @@ async function desktopOp(m: Extract<ClientMsg, { t: 'desktop' }>, local: boolean
 
 function applyPolicy(patch: Partial<Policy>) {
   for (const [k, v] of Object.entries(patch ?? {})) {
-    if (k in cfg.policy && typeof v === typeof (cfg.policy as any)[k]) (cfg.policy as any)[k] = v;
+    if (!Object.hasOwn(DEFAULT_POLICY, k) || typeof v !== typeof (DEFAULT_POLICY as any)[k]) continue;
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) continue;
+      const pct = k.endsWith('Pct');
+      if (pct ? v < 0 || v > 100 : v < (k === 'interactiveReserve' ? 0 : 1)) continue;
+    }
+    (cfg.policy as any)[k] = v;
   }
   saveConfig({ policy: cfg.policy });
   scheduler.tick();
@@ -216,8 +253,9 @@ async function runChat(r: ChatRequest, emit: (e: ChatEvent) => void, signal: Abo
   let slot;
   try {
     slot = await scheduler.acquire(r, signal, (position, reason) => emit({ type: 'queued', position, reason }));
-  } catch {
-    return; // aborted while queued
+  } catch (e) {
+    if (!signal.aborted) emit({ type: 'error', message: (e as Error).message });
+    return; // aborted while queued, or the request could not be scheduled
   }
   const t0 = Date.now();
   let tokens = 0;
@@ -304,7 +342,7 @@ async function trigger(req: IncomingMessage, res: ServerResponse) {
   }
 }
 
-const UI_DIR = process.env.ANKR_UI_DIR ?? join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
+const UI_DIR = resolve(process.env.ANKR_UI_DIR ?? join(dirname(fileURLToPath(import.meta.url)), '..', 'dist'));
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json',
@@ -413,28 +451,48 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 /** Every authenticated UI connection gets every run's events (UIs ignore runs they don't show). */
-agents.onEvent((runId, seq, ev) => { for (const send of sessions) send({ t: 'run', runId, seq, ev }); });
+agents.onEvent((runId, seq, ev) => broadcast({ t: 'run', runId, seq, ev }));
+// One snapshot a second for all windows; and a ping every 30 s, so a connection that stopped
+// answering is closed instead of kept (and buffered for) indefinitely.
+setInterval(() => { if (sessions.size) broadcast({ t: 'snap', snap: snapshot() }); }, 1000).unref();
+const alive = new WeakSet<WebSocket>();
+setInterval(() => {
+  for (const ws of sessions.values()) {
+    if (!alive.has(ws)) { ws.terminate(); continue; }
+    alive.delete(ws);
+    ws.ping();
+  }
+}, 30_000).unref();
 
 /** One UI connection: authenticate with the first message, then stream snapshots, chats and runs. */
 function session(ws: WebSocket, local = false) {
   const send = (m: ServerMsg) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(m));
   const chats = new Map<string, AbortController>();
   let authed = false;
-  let timer: NodeJS.Timeout | undefined;
   const authTimeout = setTimeout(() => !authed && ws.close(4001, 'auth timeout'), 5000);
 
+  ws.on('pong', () => alive.add(ws));
   ws.on('message', (raw) => {
     let m: ClientMsg;
     try { m = JSON.parse(String(raw)); } catch { return; }
+    if (!m || typeof m !== 'object') return;
+    // An exception in a 'message' listener stops ws reading this socket for good (the window would
+    // look connected but nothing it sends would arrive): answer with the error instead.
+    try { handle(m); } catch (e) {
+      console.error(`[ankrd] ${(m as { t?: string }).t ?? '?'} message: ${(e as Error).stack ?? e}`);
+      send({ t: 'error', message: (e as Error).message });
+    }
+  });
+  function handle(m: ClientMsg) {
     if (!authed) {
       if (m.t !== 'hello' || !tokenOk(m.token ?? '')) { ws.close(4001, 'missing or wrong token'); return; }
       authed = true;
       clearTimeout(authTimeout);
-      sessions.add(send);
+      sessions.set(send, ws);
+      alive.add(ws);
       send({ t: 'ready', node: nodeInfo() });
       send({ t: 'snap', snap: snapshot() });
       send({ t: 'schedules', jobs: agents.schedules.list() });
-      timer = setInterval(() => send({ t: 'snap', snap: snapshot() }), 1000);
       return;
     }
     if (m.t === 'chat' && typeof m.id === 'string' && !chats.has(m.id)) {
@@ -456,13 +514,13 @@ function session(ws: WebSocket, local = false) {
       for (const [runId, seen] of Object.entries(m.runs ?? {})) {
         if (!agents.has(runId)) {
           const cursor = Math.max(0,Number(seen)||0);
-          void agents.recover(runId,cursor).then(events=>{
+          void agents.recover(runId,cursor).catch((e)=>{ console.error(`[ankrd] recover ${runId}: ${(e as Error).message}`); return [] as RunEvent[]; }).then(events=>{
             if(!events.length) events.push({type:'error',message:'Run no longer available. The chat history is kept.'});
             events.forEach((ev,i)=>send({t:'run',runId,seq:cursor+i,ev}));
           });
           continue;
         }
-        for (const { seq, ev } of agents.replay(runId, seen)) send({ t: 'run', runId, seq, ev });
+        for (const { seq, ev } of agents.replay(runId, Math.max(0, Number(seen) || 0))) send({ t: 'run', runId, seq, ev });
       }
     } else if (m.t === 'answer') {
       send({ t: 'answer', id: m.id, ok: agents.answer(String(m.runId), String(m.questionId), String(m.answer ?? '')) });
@@ -505,12 +563,14 @@ function session(ws: WebSocket, local = false) {
       send({ t: 'snap', snap: snapshot() });
     } else if (m.t === 'desktop') {
       desktopOp(m, local).then(send, (e) => send({ t: 'desktop', id: m.id, ok: false, error: (e as Error).message }));
+    } else if (m.t === 'transcribe') {
+      const audio = Buffer.from(String(m.audio ?? ''), 'base64');
+      transcribe(audio, { cfg: cfg.voice }).then((text) => send({ t: 'transcribe', id: m.id, text }), (e) => send({ t: 'transcribe', id: m.id, error: (e as Error).message }));
     }
-  });
+  }
   ws.on('close', () => {
     sessions.delete(send);
     clearTimeout(authTimeout);
-    clearInterval(timer);
     chats.forEach((c) => c.abort()); // raw chats die with the UI; agent runs keep going
   });
 }
@@ -586,10 +646,11 @@ setInterval(() => {
   console.log(`[ankrd] restarting (${reason}); the new node logs to ${logFile}`);
   host.stop();
   engines.stop();
+  desktop?.close();
   server.close();
   setTimeout(() => {
     const fd = openSync(logFile, 'a');
-    const child = spawn(process.execPath, process.argv.slice(1), { cwd: process.cwd(), env: process.env, detached: true, stdio: ['ignore', fd, fd] });
+    const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { cwd: process.cwd(), env: process.env, detached: true, stdio: ['ignore', fd, fd] });
     child.unref();
     closeSync(fd);
     setTimeout(() => process.exit(0), 100);

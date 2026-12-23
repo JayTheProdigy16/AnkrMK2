@@ -510,8 +510,9 @@ export class MetaSearch {
           if (this.cache.size > 500) this.cache.delete(this.cache.keys().next().value!);
         }
         return r.text;
-      }).finally(() => this.inflight.delete(key));
-      f = { p, ctl, waiters: 0 };
+      }).finally(() => { if (this.inflight.get(key) === mine) this.inflight.delete(key); });
+      const mine = { p, ctl, waiters: 0 };
+      f = mine;
       this.inflight.set(key, f);
     }
     const flight = f;
@@ -519,7 +520,12 @@ export class MetaSearch {
     let onAbort = () => {};
     try {
       return await Promise.race([flight.p, new Promise<never>((_, rej) => {
-        onAbort = () => { if (--flight.waiters <= 0) flight.ctl.abort(signal.reason); rej(signal.reason); };
+        onAbort = () => {
+          // The last caller gone: stop it, and let a new identical search start afresh rather than join
+          // this one and fail with its abort.
+          if (--flight.waiters <= 0) { flight.ctl.abort(signal.reason); if (this.inflight.get(key) === flight) this.inflight.delete(key); }
+          rej(signal.reason);
+        };
         signal.addEventListener('abort', onAbort, { once: true });
       })]);
     } finally {

@@ -3,6 +3,7 @@ import http from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+const { waitFor } = await import('../server/wait.ts');
 const S = new URL('../server/', import.meta.url).pathname;
 const { EngineRegistry } = await import(S + 'engines.ts');
 const { Scheduler } = await import(S + 'scheduler.ts');
@@ -57,7 +58,7 @@ const ticker = setInterval(() => scheduler.tick(), 200);
 let routing = { pilot: [String(A.port)], capable: ['Big GPU'], light: ['eng-b'] };
 const base = mkdtempSync(join(tmpdir(), 'ankr-routing-'));
 const agents = new Agents(scheduler, { workspaceRoot: join(base, 'ws'), searxng: 'http://127.0.0.1:9', memory: { archive: false, dream: false }, delegation: 'prefer', schedules: false, heartbeatMin: 0, routing: () => routing, engines: () => reg.statuses() });
-for (let i = 0; i < 30 && !reg.statuses().every((e) => e.state === 'up'); i++) await sleep(200);
+await waitFor(() => reg.statuses().every((e) => e.state === 'up'), { timeoutMs: 6000 });
 assert.ok(reg.statuses().every((e) => e.state === 'up'), 'both engines up');
 
 let runN = 0;
@@ -155,7 +156,7 @@ ok('R7 affinity: each subagent keeps all its steps on one engine');
 
 // R5. pilot engine down: fall back to the other with a notice; with fallback false, wait
 A.srv.close(); A.srv.closeAllConnections?.();
-for (let i = 0; i < 40 && reg.statuses().find((e) => e.id === 'eng-a').state === 'up'; i++) await sleep(250);
+await waitFor(() => !(reg.statuses().find((e) => e.id === 'eng-a').state === 'up'), { timeoutMs: 10000 });
 assert.notEqual(reg.statuses().find((e) => e.id === 'eng-a').state, 'up', 'A is down');
 r = await run('pilot down', [[T('still here'), F('stop'), DONE]]);
 assert.equal(r.ev.type, 'done');

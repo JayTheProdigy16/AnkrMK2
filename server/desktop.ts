@@ -9,6 +9,7 @@
  * `cua-driver kwin-capture on` for exact window pictures and activation.
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { waitFor } from './wait.ts';
 import { createHash } from 'node:crypto';
 import type { DesktopConfig, DesktopWindow } from './types.ts';
 import { putImage, treeSection } from './images.ts';
@@ -38,6 +39,8 @@ export class McpStdio {
     if (Date.now() < this.retryAt) return Promise.reject(new Error(this.lastError || 'driver unavailable'));
     const p = spawn(this.exe, this.args, { stdio: ['pipe', 'pipe', 'pipe'], env: this.env });
     this.proc = p;
+    // A line left half-read by an earlier driver must not run into this one's first reply.
+    this.buf = '';
     let stderr = '';
     p.stderr!.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
     p.stdout!.on('data', (d) => {
@@ -65,7 +68,12 @@ export class McpStdio {
     p.on('error', (e) => fail(`could not start ${this.exe} (${e.message})`));
     p.on('exit', (code) => fail(`cua-driver exited (${code})`));
     return this.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'ankr', version: '0.1' } }, 15_000).then((r) => {
-      if (r.error) throw new Error(r.error.message);
+      if (r.error) {
+        // A driver that never answered is stopped (not left running beside the next one), and the
+        // next start waits like after any other failure.
+        if (this.proc === p) { fail(String(r.error.message)); p.kill(); }
+        throw new Error(this.lastError || r.error.message);
+      }
       p.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
       this.lastError = '';
     });
@@ -402,11 +410,10 @@ async function view(d: Desktop, target: { pid: number; window_id: number }, opts
   if (r.error) return `error: ${r.error}`;
   const empty = (t: string) => tree && !opts.query && (Number(t.match(/elements=(\d+)/)?.[1] ?? 99) <= 1 || /atspi_tree_empty/.test(t));
   // An app's accessibility tree can come up lazily (Chromium builds it on first use) or the walk
-  // can run out of time on a heavy page: read once more, with longer, before going without.
+  // can run out of time on a heavy page: read again, with longer, until it comes (3 s at most).
   if (empty(r.text)) {
-    await sleep(300);
-    const again = await read({ timeout_ms: 3000 });
-    if (!again.error && !empty(again.text)) r = again;
+    const again = await waitFor(async () => { const x = await read({ timeout_ms: 3000 }); return !x.error && !empty(x.text) && x; }, { timeoutMs: 3000 });
+    if (again) r = again;
   }
   const s = r.structured ?? {};
   const key = `${target.pid}:${target.window_id}`;
@@ -570,8 +577,8 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     const before = new Set((await d.windows(0)).map((w) => w.key));
     const r = await d.call('launch_app', a.url ? { urls: [String(a.url)] } : { name: String(a.app) }, 20_000);
     if (r.error) return `error: ${r.error}`;
-    let fresh: DesktopWindow[] = [];
-    for (let i = 0; i < 8 && !fresh.length; i++) { await sleep(500); fresh = (await d.windows(0)).filter((w) => !before.has(w.key)); }
+    // Until its window appears (apps take from a few hundred ms to several seconds).
+    const fresh = (await waitFor(async () => { const f = (await d.windows(0)).filter((w) => !before.has(w.key)); return f.length > 0 && f; }, { timeoutMs: 4000 })) || [];
     const list = (await d.windows(0)).slice(0, 8).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n');
     return `Opened ${a.url ? a.url : a.app}. ${fresh.length ? `New window: ${fresh[0].key} ${fresh[0].app} — "${fresh[0].title}".` : 'No new window appeared yet (it may have opened in an existing one, e.g. a browser tab).'}\nWindows, front first:\n${list}`;
   }
@@ -579,7 +586,6 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
   if (!target) return 'error: `window` must be "pid:window_id" from desktop op "windows".';
   const key = `${target.pid}:${target.window_id}`;
   if (op === 'look') return view(d, target, { query: a.query ? String(a.query) : undefined, tree: a.tree !== false });
-  if (op === 'capture') return view(d, target, { tree: false });
   if (op === 'zoom') {
     if ([a.x, a.y, a.to_x, a.to_y].some((v) => v == null)) return 'error: zoom needs x, y (top left) and to_x, to_y (bottom right) of a region in the latest screenshot of the window.';
     const region = { x1: Number(a.x), y1: Number(a.y), x2: Number(a.to_x), y2: Number(a.to_y) };

@@ -4,7 +4,7 @@
  * Exposed as an external store so only the components that show live stats re-render each second.
  */
 import { useSyncExternalStore } from 'react';
-import type { MemoryChange, ChatEvent, ChatRequest, ClientMsg, FileContent, FileEntry, Job, JobRun, Policy, RunEvent, RunRequest, ServerMsg, Snapshot, Task } from '../../server/types';
+import type { MemoryChange, ChatRequest, ClientMsg, FileContent, FileEntry, Job, JobRun, Policy, RunEvent, RunRequest, ServerMsg, Snapshot, Task } from '../../server/types';
 
 export interface NodeConn {
   id: string;
@@ -29,7 +29,6 @@ let nodes: NodeConn[] = [];
 const listeners = new Set<() => void>();
 /** Live socket per node, and the chat listeners waiting on it. */
 const sockets = new Map<string, WebSocket>();
-const chatHandlers = new Map<string, (e: ChatEvent) => void>();
 const stopped = new Set<string>();
 
 /** Live delivery uses a socket cursor. The pane records its own cursor as it applies those events. */
@@ -66,7 +65,9 @@ const wsUrl = (n: { url: string }) => {
 function connect(id: string, delay = 1000) {
   const n = nodes.find((x) => x.id === id);
   if (!n || stopped.has(id)) return;
-  const ws = new WebSocket(wsUrl(n));
+  let ws: WebSocket;
+  // A malformed saved address throws here; it must not stop the app from loading.
+  try { ws = new WebSocket(wsUrl(n)); } catch (e) { patch(id, { state: 'offline', error: (e as Error).message }); return; }
   sockets.set(id, ws);
   const send = (m: ClientMsg) => ws.send(JSON.stringify(m));
   ws.onopen = () => send({ t: 'hello', token: n.token });
@@ -89,8 +90,6 @@ function connect(id: string, delay = 1000) {
       const gpu = { ...cur.history.gpu };
       for (const g of m.snap.host?.gpus ?? []) gpu[g.id] = push(gpu[g.id], g.util);
       patch(id, { snap: m.snap, history: { cpu: push(cur.history.cpu, m.snap.host?.cpu.util ?? 0), gpu } });
-    } else if (m.t === 'chat') {
-      chatHandlers.get(m.id)?.(m.ev);
     } else if (m.t === 'run') {
       const f = follows.get(m.runId);
       // A live event may arrive before a requested replay. Only consume the next event in order.
@@ -100,6 +99,8 @@ function connect(id: string, delay = 1000) {
       // Finished: stop tracking it (a subagent's 'done' comes before its parent's, so this is safe).
       if (m.ev.type === 'done' || m.ev.type === 'error') follows.delete(m.runId);
       if (m.ev.type === 'tool' && m.ev.state !== 'running' && FILE_TOOLS.has(m.ev.name)) { filesVersion++; fileListeners.forEach((l) => l()); }
+    } else if (m.t === 'speak') {
+      speakHandlers.forEach((h) => h(m));
     } else if (m.t === 'tasks') {
       taskHandlers.forEach((h) => h(m.threadId, m.tasks));
     } else if (m.t === 'schedules') {
@@ -107,7 +108,7 @@ function connect(id: string, delay = 1000) {
       schedListeners.forEach((l) => l());
     } else if (m.t === 'schedRun' || m.t === 'schedDone') {
       schedHandlers.forEach((h) => h(id, m.t === 'schedRun' ? 'began' : 'ended', m.job, m.run));
-    } else if (m.t === 'files' || m.t === 'file' || m.t === 'steer' || m.t === 'answer' || m.t === 'memory' || m.t === 'runlog' || m.t === 'schedOp' || m.t === 'mem' || m.t === 'tasksFor' || m.t === 'desktop') {
+    } else if (m.t === 'files' || m.t === 'file' || m.t === 'steer' || m.t === 'answer' || m.t === 'memory' || m.t === 'runlog' || m.t === 'schedOp' || m.t === 'mem' || m.t === 'tasksFor' || m.t === 'desktop' || m.t === 'transcribe') {
       pending.get(m.id)?.done(m);
     }
   };
@@ -115,7 +116,6 @@ function connect(id: string, delay = 1000) {
     if (sockets.get(id) !== ws) return;
     sockets.delete(id);
     // Requests in flight on this socket are gone (the node frees their slots); tell their panes.
-    for (const [cid, h] of chatHandlers) if (cid.startsWith(`${id}:`)) h({ type: 'error', message: 'connection to node lost' });
     for (const p of pending.values()) if (p.node === id) p.done({ t: 'error', message: 'connection to node lost' });
     if (stopped.has(id)) return;
     patch(id, { state: 'offline', error: ev.reason || (ev.code === 1006 ? 'unreachable' : `closed (${ev.code})`) });
@@ -133,18 +133,37 @@ export function initNodes() {
   nodes.forEach((n) => connect(n.id));
 }
 
-export function addNode(url: string, token?: string, name?: string) {
+/** A node address as typed ("workstation:7420", "http://10.0.0.5:7420/") made a URL, or an error. */
+export function nodeUrl(raw: string): { url: string } | { error: string } {
+  let text = raw.trim().replace(/\/+$/, '');
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = `http://${text}`;
+  try {
+    const u = new URL(text);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return { error: 'use an http:// or https:// address' };
+    return { url: `${u.origin}${u.pathname.replace(/\/+$/, '')}` };
+  } catch { return { error: `not an address: ${raw.trim()}` }; }
+}
+
+/** Add a node; an address that can't be a URL is refused (saved, it would fail on every load). */
+export function addNode(raw: string, token?: string, name?: string): string | undefined {
+  const parsed = nodeUrl(raw);
+  if ('error' in parsed) return parsed.error;
   const id = `n${Date.now().toString(36)}`;
-  nodes = [...nodes, { id, url: url.trim(), token: token?.trim() || undefined, name: name?.trim() ?? '', state: 'connecting', history: { cpu: [], gpu: {} } }];
+  nodes = [...nodes, { id, url: parsed.url, token: token?.trim() || undefined, name: name?.trim() ?? '', state: 'connecting', history: { cpu: [], gpu: {} } }];
   persist();
   emit();
   connect(id);
+  return undefined;
 }
 
 export function removeNode(id: string) {
   stopped.add(id);
   sockets.get(id)?.close();
   sockets.delete(id);
+  // The socket's close handler sees it is no longer current and does nothing, so whatever was
+  // waiting on this node is told here instead of waiting out its timeout (or for good).
+  for (const p of pending.values()) if (p.node === id) p.done({ t: 'error', message: 'node removed' });
+  for (const [runId, f] of follows) if (f.node === id) { follows.delete(runId); f.on({ type: 'error', message: 'node removed' }, f.seen); }
   nodes = nodes.filter((n) => n.id !== id);
   persist();
   emit();
@@ -163,6 +182,8 @@ export function useConnected(node?: string) {
 }
 
 export const useNodes = () => useSyncExternalStore(subscribe, getNodes);
+/** One plain value picked from the nodes: re-renders only when it changes, not on every stats tick. */
+export const useNodeValue = <T extends string | number | boolean | undefined>(pick: (list: NodeConn[]) => T): T => useSyncExternalStore(subscribe, () => pick(nodes));
 
 export const hasNode = () => nodes.some((n) => n.state === 'online');
 
@@ -217,6 +238,9 @@ export function forgetThread(node: string, threadId: string, workspace?: string)
 }
 
 /** Follow a run the node started on its own (a subagent), on the same node as its parent. */
+/** Whether this window is still receiving a run's events (it has not ended). */
+export const isFollowing = (runId: string) => follows.has(runId);
+
 export function followRun(runId: string, parentRunId: string, on: RunListener) {
   const parent = follows.get(parentRunId);
   if (parent) follow(runId, parent.node, 0, on);
@@ -236,28 +260,6 @@ export function stopRun(runId: string) {
   if (ws?.readyState !== WebSocket.OPEN) return false;
   ws.send(JSON.stringify({ t: 'stop', runId } satisfies ClientMsg));
   return true;
-}
-
-let chatSeq = 0;
-
-/** Stream a scheduled chat completion from the best node. Resolves when it finishes, fails or is aborted. */
-export function chat(req: ChatRequest, on: (e: ChatEvent & { node?: string }) => void, signal?: AbortSignal): Promise<void> {
-  const n = pickNode(req.priority);
-  const ws = n && sockets.get(n.id);
-  if (!n || ws?.readyState !== WebSocket.OPEN) {
-    on({ type: 'error', message: 'no node with a running engine' });
-    return Promise.resolve();
-  }
-  const id = `${n.id}:${(chatSeq++).toString(36)}`;
-  return new Promise((resolve) => {
-    const finish = () => { chatHandlers.delete(id); resolve(); };
-    chatHandlers.set(id, (e) => {
-      on({ ...e, node: n.name });
-      if (e.type === 'done' || e.type === 'error') finish();
-    });
-    signal?.addEventListener('abort', () => { ws.send(JSON.stringify({ t: 'cancel', id } satisfies ClientMsg)); finish(); }, { once: true });
-    ws.send(JSON.stringify({ t: 'chat', id, req } satisfies ClientMsg));
-  });
 }
 
 // ───────── workspace files (artifacts pane) ─────────
@@ -387,4 +389,29 @@ export function desktopRequest(op: DesktopMsg['op'], args: Omit<DesktopMsg, 't' 
   if (!node) return Promise.resolve({ t: 'desktop', id: '', ok: false, error: 'no desktop' });
   return request(node, { t: 'desktop', id: `d${++reqSeq}`, op, ...args }, (m) => m as DesktopReply, timeoutMs)
     .catch((e: Error) => ({ t: 'desktop' as const, id: '', ok: false, error: e.message }));
+}
+
+// ───────── voice ─────────
+
+type SpeakMsg = Extract<ServerMsg, { t: 'speak' }>;
+const speakHandlers = new Set<(m: SpeakMsg) => void>();
+/** An agent's speak tool, on any node: say this or play this. */
+export function onSpeak(h: (m: SpeakMsg) => void) { speakHandlers.add(h); return () => { speakHandlers.delete(h); }; }
+
+/** A WAV clip (base64) to text, by the node's Whisper server. An aborted request is not waited for. */
+export function transcribeAudio(node: string | undefined, audio: string, signal?: AbortSignal): Promise<string> {
+  const id = nodeFor(node) ?? nodes.find((n) => n.state === 'online')?.id;
+  if (!id) return Promise.reject(new Error('no node connected'));
+  const answer = request(id, { t: 'transcribe', id: `v${++reqSeq}`, audio }, (m) => {
+    if (m.t !== 'transcribe') throw new Error('unexpected reply');
+    if (m.error) throw new Error(m.error);
+    return m.text ?? '';
+  }, 35_000);
+  if (!signal) return answer;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new DOMException('aborted', 'AbortError'));
+    if (signal.aborted) return abort();
+    signal.addEventListener('abort', abort, { once: true });
+    answer.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }

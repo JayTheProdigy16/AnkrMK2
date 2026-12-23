@@ -308,7 +308,9 @@ export type ClientMsg =
   | { t: 'schedOp'; id: string; op: 'pause' | 'resume' | 'run' | 'delete'; jobId: string }
   /** Agentic Mode and the node's own desktop (desktop.ts): its windows, their pictures, bringing one
    *  forward or onto the stage (`rect` in desktop coordinates), and giving staged windows back. */
-  | { t: 'desktop'; id: string; op: 'windows' | 'shot' | 'screen' | 'front' | 'stage' | 'restore'; pid?: number; window?: number; max?: number; rect?: { x: number; y: number; w: number; h: number } };
+  | { t: 'desktop'; id: string; op: 'windows' | 'shot' | 'screen' | 'front' | 'stage' | 'restore'; pid?: number; window?: number; max?: number; rect?: { x: number; y: number; w: number; h: number } }
+  /** Dictation: a WAV clip (base64) for the node's Whisper server. Answered with { t: 'transcribe', id, text | error }. */
+  | { t: 'transcribe'; id: string; audio: string };
 
 export type ServerMsg =
   /** `ui`: the UI build this node serves (see uiBuild in index.ts). */
@@ -337,6 +339,9 @@ export type ServerMsg =
   | { t: 'schedOp'; id: string; ok: boolean; error?: string }
   | { t: 'mem'; id: string; data?: unknown; error?: string }
   | { t: 'desktop'; id: string; ok: boolean; windows?: DesktopWindow[]; image?: string; error?: string }
+  | { t: 'transcribe'; id: string; text?: string; error?: string }
+  /** An agent's speak tool: say this (the window's speech voices) or play this audio. */
+  | { t: 'speak'; text?: string; voice?: string; audio?: { format: 'wav' | 'pcm'; data: string } }
   | { t: 'error'; message: string };
 
 /** A real window on the desktop the node owns (desktop.ts). */

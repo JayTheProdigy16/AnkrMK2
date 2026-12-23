@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useDispatch, type Pane } from '../lib/store';
-import { listWorkspace, readWorkspaceFile, useFilesVersion, useNodes } from '../lib/nodes';
+import { listWorkspace, readWorkspaceFile, useFilesVersion, useNodeValue } from '../lib/nodes';
 import { md } from '../lib/markdown';
 import { PaneHeader } from './PaneHeader';
 import type { FileContent, FileEntry } from '../../server/types';
@@ -18,9 +18,10 @@ const ago = (t: number) => {
 /** Browse and preview the files agents wrote in this workspace, on the node that holds them. */
 export function ArtifactsPane({ pane, parentTitle, focused, maximized, wsName = 'default', wsNode }: Props) {
   const d = useDispatch();
-  const nodes = useNodes();
   const version = useFilesVersion();
-  const node = (wsNode && nodes.find((n) => n.id === wsNode && n.state === 'online')) || nodes.find((n) => n.state === 'online');
+  // The node's id only: the pane (and the Markdown it renders) need not follow every stats tick.
+  const nodeId = useNodeValue((nodes) => ((wsNode && nodes.find((n) => n.id === wsNode && n.state === 'online')) || nodes.find((n) => n.state === 'online'))?.id);
+  const node = nodeId ? { id: nodeId } : undefined;
   const [files, setFiles] = useState<FileEntry[] | null>(null);
   const [file, setFile] = useState<FileContent | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -102,9 +103,10 @@ function Preview({ file, source }: { file: FileContent; source: boolean }) {
   const e = ext(file.path);
   const text = file.text;
   const table = useMemo(() => (text != null && (e === 'csv' || e === 'tsv') ? parseCsv(text, e === 'tsv' ? '\t' : ',') : null), [text, e]);
+  const html = useMemo(() => (text != null && (e === 'md' || e === 'markdown') ? md(text) : undefined), [text, e]);
   if (file.dataUrl) return <div className="art-image"><img src={file.dataUrl} alt={file.path} /></div>;
   if (text == null) return <div className="art-empty center">Binary file ({size(file.size)}). Use Download to open it.</div>;
-  if (!source && (e === 'md' || e === 'markdown')) return <div className="art-scroll"><div className="prose md" dangerouslySetInnerHTML={{ __html: md(text) }} /></div>;
+  if (!source && (e === 'md' || e === 'markdown')) return <div className="art-scroll"><div className="prose md" dangerouslySetInnerHTML={{ __html: html! }} /></div>;
   // Opaque-origin sandbox: scripts run, but can't touch Ankr, its storage or the node connection.
   if (!source && (e === 'html' || e === 'htm')) return <iframe className="art-frame" sandbox="allow-scripts allow-modals" srcDoc={text} title={file.path} />;
   if (!source && table) {

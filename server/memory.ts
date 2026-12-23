@@ -461,12 +461,12 @@ export class Memory {
     appendFileSync(join(this.dir, HISTORY), `${JSON.stringify({ ...e, summary: redactSecrets(e.summary) })}\n`);
   }
 
-  private async state(): Promise<{ cursor: number; lastDream: number; backfilled: boolean }> {
+  private async state(): Promise<{ cursor: number; lastDream: number; backfilled: boolean; backfillAt: number }> {
     try {
       const s = JSON.parse(await readFile(join(this.dir, STATE), 'utf8'));
-      return { cursor: Number(s.cursor) || 0, lastDream: Number(s.lastDream) || 0, backfilled: !!s.backfilled };
+      return { cursor: Number(s.cursor) || 0, lastDream: Number(s.lastDream) || 0, backfilled: !!s.backfilled, backfillAt: Number(s.backfillAt) || 0 };
     } catch {
-      return { cursor: 0, lastDream: 0, backfilled: false };
+      return { cursor: 0, lastDream: 0, backfilled: false, backfillAt: 0 };
     }
   }
 
@@ -476,7 +476,13 @@ export class Memory {
     return (await this.state()).backfilled;
   }
 
-  async setState(patch: Partial<{ cursor: number; lastDream: number; backfilled: boolean }>) {
+  /** How far the import got: chats saved up to this time are in (a pass that stopped resumes here). */
+  async backfillAt() {
+    await this.ready;
+    return (await this.state()).backfillAt;
+  }
+
+  async setState(patch: Partial<{ cursor: number; lastDream: number; backfilled: boolean; backfillAt: number }>) {
     await writeFile(join(this.dir, STATE), JSON.stringify({ ...(await this.state()), ...patch }));
   }
 

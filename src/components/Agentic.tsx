@@ -111,7 +111,7 @@ export function AgenticWorkspace({ state }: { state: State }) {
       const editing = !!t?.closest('input, textarea, select, [contenteditable]');
       if (e.key === 'Escape') {
         const inFront = !!t?.closest('.ag-front');
-        if (busy && chat?.runId && !inFront) { e.preventDefault(); stop(chat); }
+        if (busy && chat?.runId && !inFront) { e.preventDefault(); stop(chat, d); }
         else if (front && !editing) { e.preventDefault(); d({ type: 'front', id: null }); }
         // The field keeps the keyboard while the terminal is in front, so Escape there sends it back too.
         else if (termFront && (!editing || t === field.current)) { e.preventDefault(); setTermFront(false); }
@@ -195,7 +195,7 @@ function Thread({ chat, pending }: { chat: Pane; pending?: Message['ask'] }) {
             case 'system': return <div key={it.m.id} className="ag-line sys">{it.m.text}</div>;
             case 'ask': return it.m.ask === pending ? null : <QuestionCard key={it.m.id} q={it.m.ask!} />;
             case 'agent': return <AgentLine key={it.m.id} m={it.m} />;
-            case 'steps': return <ol key={it.key} className="ag-steps">{it.steps.map((m) => <StepRow key={m.id} m={m} chat={chat} />)}</ol>;
+            case 'steps': return <ol key={it.key} className="ag-steps">{it.steps.map((m) => <StepRow key={m.id} m={m} chatId={chat.id} ws={chat.ws} />)}</ol>;
           }
         })}
         {chat.status === 'queued' && <div className="ag-line sys"><span className="spin" /> Queued {chat.note && chat.note !== 'sending' ? '· ' + chat.note : ''}</div>}
@@ -217,7 +217,9 @@ const AgentLine = memo(function AgentLine({ m }: { m: Message }) {
   );
 });
 
-const StepRow = memo(function StepRow({ m, chat }: { m: Message; chat: Pane }) {
+// The chat's id and workspace, not the chat: the chat is a new object on every streamed token, and
+// every step row of the thread would render again with it.
+const StepRow = memo(function StepRow({ m, chatId, ws }: { m: Message; chatId: string; ws: string }) {
   const d = useDispatch();
   const [open, setOpen] = useState(false);
   const t = m.tool!;
@@ -234,8 +236,8 @@ const StepRow = memo(function StepRow({ m, chat }: { m: Message; chat: Pane }) {
       <button className="ag-step-text" onClick={() => detail && setOpen(!open)} aria-expanded={open} disabled={!detail}>
         <span className="ag-step-app">{step.app}</span> · {step.action}{step.target && <span className="ag-step-target"> {step.target}</span>}
       </button>
-      {m.subRunId && <button className="ag-step-link" onClick={() => void openSubagent(d, chat.id, m.subRunId!, step.target)}>watch</button>}
-      {wrote && <button className="ag-step-link" onClick={() => d({ type: 'openArtifacts', ws: chat.ws, file: wrote, target: chat.id })}>open</button>}
+      {m.subRunId && <button className="ag-step-link" onClick={() => void openSubagent(d, chatId, m.subRunId!, step.target)}>watch</button>}
+      {wrote && <button className="ag-step-link" onClick={() => d({ type: 'openArtifacts', ws, file: wrote, target: chatId })}>open</button>}
       {t.ms != null && !running && t.ms >= 1000 && <span className="ag-step-ms">{(t.ms / 1000).toFixed(1)}s</span>}
       {!open && running && live && <div className="ag-step-out">{live}</div>}
       {!open && t.state === 'error' && <div className="ag-step-out err">{firstLine(t.result)}</div>}
@@ -335,7 +337,7 @@ function Field({ chat, wsId, wsName, question, inputRef, connected }: {
           placeholder={!connected ? 'Node offline. Your draft is kept.' : question ? 'Type your answer…' : busy ? 'Add direction, or press Esc to stop…' : 'Ask Ankr anything…'}
           onChange={(e) => setValue(e.target.value)} onKeyDown={onKey} />
         {busy && chat?.runId && !value.trim()
-          ? <button className="ag-send stop" title="Stop (Esc)" onClick={() => stop(chat)}><span className="stop-sq" /></button>
+          ? <button className="ag-send stop" title="Stop (Esc)" onClick={() => stop(chat, d)}><span className="stop-sq" /></button>
           : <button className="ag-send" title={question ? 'Answer (Enter)' : busy ? 'Send direction (Enter)' : 'Send (Enter)'} onClick={send}
               disabled={!connected || answering || (!value.trim() && !reply.choices.length)}><I.ArrowUp width={17} height={17} /></button>}
       </div>

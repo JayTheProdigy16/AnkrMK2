@@ -7,7 +7,8 @@ import { seed } from './lib/seed';
 import { Sidebar } from './components/Sidebar';
 import { TopBar, StatusBar } from './components/Chrome';
 import { PaneArea } from './components/PaneArea';
-import { initNodes, onScheduled, onTaskList, onNodeReady, fetchTaskLists } from './lib/nodes';
+import { initNodes, onScheduled, onTaskList, onNodeReady, fetchTaskLists, onSpeak } from './lib/nodes';
+import { speaker } from './lib/voice';
 import { wsFolder } from './lib/store';
 import { CommandPalette } from './components/CommandPalette';
 import { resumeRuns } from './lib/agent';
@@ -46,6 +47,11 @@ export default function App() {
   }, []);
 
   useEffect(() => { if (loaded === 'saved') saveState(state); }, [state, loaded]);
+  // An agent's speak tool: this window says it (or plays the audio).
+  useEffect(() => onSpeak((m) => {
+    if (m.audio) void speaker.play(m.audio.format, m.audio.data).catch((e) => console.warn('ankr: could not play audio', e));
+    else if (m.text) speaker.say(m.text, m.voice);
+  }), []);
 
   // The desktop shell (desktop/main.cjs): Super+A from anywhere asks for a mode; whichever mode the
   // UI is in, the shell covers the screen for Agentic Mode and gives it back as it was for Desktop.

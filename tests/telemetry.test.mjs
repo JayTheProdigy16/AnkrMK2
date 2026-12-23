@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
+const { waitFor } = await import('../server/wait.ts');
 const S = new URL('../server/', import.meta.url).pathname;
 const { EngineRegistry } = await import(S + 'engines.ts');
 const T = await import(S + 'enginetelemetry.ts');
@@ -47,7 +48,9 @@ const nsrv = await listen((req, res) => {
 {
   const reg = new EngineRegistry([{ id: 'nf', url: `http://127.0.0.1:${nsrv.address().port}`, kind: 'ninfer' }], [], host);
   const e = reg.get('nf');
+  const p1 = Date.now();
   await e.probe(host);
+  const p1end = Date.now();
   let t = e.status.telemetry;
   assert.equal(t.source, 'poll');
   assert.equal(t.gpus.length, 2);
@@ -62,14 +65,20 @@ const nsrv = await listen((req, res) => {
   assert.ok(Math.abs(t.totals.since - (Date.now() - 1840.06 * 1000)) < 5000);
   assert.equal(t.prefillTps, undefined, 'one sample: no rate yet');
   // Work happens: counters move, the scheduler has requests in each phase.
-  await sleep(500);
+  // The next sample needs a later timestamp than the first (rates are per elapsed ms).
+  await waitFor(() => Date.now() > p1end);
   const c = LOAD.counters;
   load = { ...LOAD, counters: { ...c, computed_prefill_tokens: c.computed_prefill_tokens + 2000, committed_decode_tokens: c.committed_decode_tokens + 100, decode_rounds: c.decode_rounds + 50, decode_row_rounds: c.decode_row_rounds + 150 }, requests: { ...LOAD.requests, running: 3, waiting: 2 } };
   stats = { ...STATS, scheduler: { ...STATS.scheduler, waiting: 2, prefilling: 1, materializing: 1, running: 3 }, queue: { depth: 2, entries: [] } };
+  const p2 = Date.now();
   await e.probe(host);
+  const p2end = Date.now();
   t = e.status.telemetry;
-  assert.ok(t.prefillTps > 2000 && t.prefillTps < 4500, `prefill rate ${t.prefillTps}`);
-  assert.ok(t.decodeTps > 100 && t.decodeTps < 225, `decode rate ${t.decodeTps}`);
+  // Each sample is taken during its probe, so the time between them lies within these bounds.
+  const rate = (n) => [(n * 1000) / (p2end - p1), (n * 1000) / Math.max(1, p2 - p1end)];
+  const within = (v, [lo, hi]) => v >= lo * 0.999 && v <= hi * 1.001;
+  assert.ok(within(t.prefillTps, rate(2000)), `prefill rate ${t.prefillTps} not within ${rate(2000)}`);
+  assert.ok(within(t.decodeTps, rate(100)), `decode rate ${t.decodeTps} not within ${rate(100)}`);
   assert.deepEqual(t.sched, { waiting: 2, prefilling: 2, decoding: 3, queueDepth: 2, decodeBatch: 3 });
   assert.equal(t.history.decode.length, 2);
   assert.equal(e.status.tps, Math.round(t.decodeTps));
@@ -157,13 +166,13 @@ const BM = JSON.parse(fx('basalt/metrics.json'));
   const got = [];
   const st = new T.StateStream(`http://127.0.0.1:${srv.address().port}/api/state/stream`, () => undefined, (j) => got.push(j.n), [50, 50, 50], 300);
   st.open();
-  for (let i = 0; i < 40 && got.length < 3; i++) await sleep(50);
+  await waitFor(() => got.length >= 3, { timeoutMs: 2000 });
   assert.ok(got.length >= 3, `frames across reconnects: ${got}`);
   assert.ok(conns >= 3);
   // Silent: connected but no bytes → aborted by the watchdog and retried.
   mode = 'silent';
   const before = conns;
-  for (let i = 0; i < 40 && conns < before + 2; i++) await sleep(50);
+  await waitFor(() => conns >= before + 2, { timeoutMs: 2000 });
   assert.ok(conns >= before + 2, 'a silent stream is dropped and reconnected');
   assert.equal(st.fresh(250), false, 'a silent stream is never "fresh"');
   // Absent route: backs off for minutes instead of hammering.
@@ -211,9 +220,9 @@ const BM = JSON.parse(fx('basalt/metrics.json'));
   await e.probe(host);
   assert.equal(e.status.state, 'up');
   assert.equal(e.status.telemetry.source, 'poll', 'first probe polls');
-  for (let i = 0; i < 40 && !clients.size; i++) await sleep(25);
+  await waitFor(() => clients.size, { timeoutMs: 1000 });
   push({});
-  for (let i = 0; i < 40 && e.status.telemetry.source !== 'stream'; i++) await sleep(50);
+  await waitFor(() => e.status.telemetry.source === 'stream', { timeoutMs: 2000 });
   assert.equal(e.status.telemetry.source, 'stream', 'a pushed frame updates status without a probe');
   assert.equal(e.status.slots.total, 4, 'the frame\'s figures (4 lanes)');
   assert.deepEqual(e.status.telemetry.counters, { requests: 0, failed: 0, rejected: 0, cancelled: 0, preemptions: 0 }, 'frame totals + Prometheus counters');
@@ -224,7 +233,7 @@ const BM = JSON.parse(fx('basalt/metrics.json'));
   // Busy, pushed: decode rate and a slot reading its prompt show at once.
   const slots = frame0.slots.map((r, i) => i === 0 ? { ...r, is_processing: true, state: 'prefill', prompt_tokens: 10000, prefill_done: 2500 } : i === 1 ? { ...r, is_processing: true, state: 'decoding' } : r);
   for (const c of clients) c.write(`event: state\ndata: ${JSON.stringify({ ...frame0, slots, live: { ...frame0.live, state: 'generating', tok_s: 321.4, prefill_tok_s_mean: 6100, slots: { total: 4, active: 2, queue_depth: 1 }, queued: 1 } })}\n\n`);
-  for (let i = 0; i < 40 && e.status.tps !== 321; i++) await sleep(25);
+  await waitFor(() => e.status.tps === 321, { timeoutMs: 1000 });
   assert.equal(e.status.tps, 321);
   assert.equal(e.status.note, 'prefill 25% of 10k · 6.1k tok/s');
   assert.deepEqual(e.status.telemetry.sched, { waiting: 1, prefilling: 1, decoding: 1, queueDepth: 1, decodeBatch: 1 });

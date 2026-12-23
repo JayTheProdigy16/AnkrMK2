@@ -1,18 +1,24 @@
 /** Tiny, dependency-free markdown → HTML for agent output. Escapes everything first. */
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-/** Inline markdown. Code spans are cut out first so nothing inside them gets formatted. */
+/**
+ * Inline markdown. Code spans and links are cut out first (and put back last), so nothing inside
+ * them gets formatted: in particular the bare-URL autolinker never runs inside a link's href, which
+ * would close the attribute early and let the rest of the URL become attributes of the tag.
+ */
 const inline = (s: string) => {
   const codes: string[] = [];
+  const links: string[] = [];
+  const hold = (html: string) => `\u0001${links.push(html) - 1}\u0001`;
   const out = esc(s)
     .replace(/`([^`]+)`/g, (_, c: string) => `\u0000${codes.push(c) - 1}\u0000`)
+    // Links: http(s) only, no parentheses or spaces in the URL; the text is already escaped.
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s()&]*(?:&amp;[^\s()&]*)*)\)/g, (_, text: string, url: string) => hold(`<a href="${url}" target="_blank" rel="noreferrer noopener">${text}</a>`))
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
     .replace(/(^|\s)_([^_]+)_(?=\s|$|[.,;:!?)])/g, '$1<em>$2</em>')
-    // Links: http(s) only; the text is already escaped.
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)&]*(?:&amp;[^\s)&]*)*)\)/g, '<a href="$2" target="_blank" rel="noreferrer noopener">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, '$1<a href="$2" target="_blank" rel="noreferrer noopener">$2</a>');
-  return out.replace(/\u0000(\d+)\u0000/g, (_, i: string) => `<code>${codes[Number(i)]}</code>`);
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)\u0001]+[^\s<).,;:!?'"\u0001])/g, (_, pre: string, url: string) => pre + hold(`<a href="${url}" target="_blank" rel="noreferrer noopener">${url}</a>`));
+  return out.replace(/\u0001(\d+)\u0001/g, (_, i: string) => links[Number(i)]).replace(/\u0000(\d+)\u0000/g, (_, i: string) => `<code>${codes[Number(i)]}</code>`);
 };
 
 export function md(src: string, copyCode = false, memoryActions = false): string {
