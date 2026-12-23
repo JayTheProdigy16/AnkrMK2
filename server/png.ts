@@ -54,32 +54,6 @@ function encode({ w, h, px }: Image): Buffer {
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw, { level: 6 })), chunk('IEND', Buffer.alloc(0))]);
 }
 
-/** The PNG (base64) no wider or taller than `max` px (area averaged), with its new size; the same
- *  picture if it is already small enough or can't be read. */
-export function scalePng(base64: string, max: number): { data: string; w?: number; h?: number; scale: number } {
-  try {
-    const img = decode(Buffer.from(base64, 'base64'));
-    if (!img) return { data: base64, scale: 1 };
-    const s = Math.min(1, max / Math.max(img.w, img.h));
-    if (s >= 1) return { data: base64, w: img.w, h: img.h, scale: 1 };
-    const w = Math.max(1, Math.round(img.w * s)), h = Math.max(1, Math.round(img.h * s));
-    const px = Buffer.alloc(w * h * 4);
-    for (let y = 0; y < h; y++) {
-      const y0 = Math.floor(y * img.h / h), y1 = Math.max(y0 + 1, Math.floor((y + 1) * img.h / h));
-      for (let x = 0; x < w; x++) {
-        const x0 = Math.floor(x * img.w / w), x1 = Math.max(x0 + 1, Math.floor((x + 1) * img.w / w));
-        let r = 0, g = 0, b = 0, a = 0;
-        for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) {
-          const o = (yy * img.w + xx) * 4; r += img.px[o]; g += img.px[o + 1]; b += img.px[o + 2]; a += img.px[o + 3];
-        }
-        const n = (y1 - y0) * (x1 - x0), o = (y * w + x) * 4;
-        px[o] = r / n; px[o + 1] = g / n; px[o + 2] = b / n; px[o + 3] = a / n;
-      }
-    }
-    return { data: encode({ w, h, px }).toString('base64'), w, h, scale: w / img.w };
-  } catch { return { data: base64, scale: 1 }; }
-}
-
 /** The PNG (base64) with a red ring and a dot at each point, or undefined if it can't be read. */
 export function markPoints(base64: string, points: { x: number; y: number }[]): string | undefined {
   try {
