@@ -2,6 +2,8 @@
 
 Local-first, multi-pane workspace for AI agents, with an Agentic Mode that can take over the desktop.
 
+![Ankr running a job on local engines](docs/media/demo.gif)
+
 **Contents:** [What is Ankr?](#what-is-ankr) · [Quick start](#quick-start) · [Prerequisites](#prerequisites) ·
 [New here? Start here](#new-here-start-here) · [How Ankr compares](#how-ankr-compares) · [Install, develop, and build](#install-develop-and-build) · [Tests](#tests) · [Repository layout](#repository-layout) ·
 [Architecture](#architecture) · [Sessions and history](#sessions-and-history) ·
