@@ -85,7 +85,7 @@ What's new is the computer around the chat:
   action reports what it changed. Sites that turn automated fetches away are opened in your browser
   instead.
 
-See [Two modes: Desktop and Agentic](#two-modes-desktop-and-agentic) for the details.
+See [Two modes: Agentic first, Desktop as fallback](#two-modes-agentic-first-desktop-as-fallback) for the details.
 
 ## New here? Start here
 
@@ -656,7 +656,7 @@ Strata, NInfer and Basalt are public projects by the same author. The author's o
 **FTL**, a personal fork of Basalt — if you run FTL, Ankr talks to it as a Basalt engine (same
 `/health`, `/metrics`, `/slots` endpoints).
 
-Strata, NInfer and Basalt are public projects by the same author; Ankr speaks their health, status and metrics endpoints natively (see the table below).
+Ankr speaks their health, status and metrics endpoints natively (see the table below).
 
 Engines are found automatically in two ways: on any port a process named like an engine (`ninfer`, `llama-server`, `strata`, `vllm`, …) is listening on, and on local ports 8080–8090, 8000–8010, 1234, 5000, 5001, 11434 and 30000. To list one explicitly, or to give it an API key, edit `~/ankr/node.json`:
 

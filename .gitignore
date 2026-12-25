@@ -57,3 +57,6 @@ CLAUDE.local.md
 result*
 .direnv/
 coverage/
+
+# Local audit reports (name private homelab details)
+audit-*.md
