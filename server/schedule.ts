@@ -169,6 +169,8 @@ export interface ScheduleHooks {
   probe?: (host: string | undefined, command: string) => Promise<{ ok: boolean; output: string }>;
   /** Problems the node sees itself (disks nearly full…), reported by the heartbeat. */
   alerts?: () => string[];
+  /** The check-in: whether to look now (`auto`: on its clock, not "run now"), and the prompt to look with. */
+  checkin?: (job: Job, auto: boolean) => Promise<{ skip: string } | { prompt: string }>;
   /** Jobs changed (created, ran, finished…): tell the UIs. */
   changed: (jobs: Job[]) => void;
   /** A run began / ended: for the UIs to follow it and notify. */
@@ -185,17 +187,21 @@ export class Schedules {
   private file: string;
   private heartbeatFile: string;
   private heartbeatMin: number;
+  private checkInMin: number;
   private hooks: ScheduleHooks;
 
-  constructor(file: string, heartbeatFile: string, heartbeatMin: number, hooks: ScheduleHooks) {
+  /** checkInMin: minutes between check-ins (Ankr looks for something worth bringing up); 0 or unset: none. */
+  constructor(file: string, heartbeatFile: string, heartbeatMin: number, hooks: ScheduleHooks, opts: { checkInMin?: number } = {}) {
     this.file = file;
     this.heartbeatFile = heartbeatFile;
     this.heartbeatMin = heartbeatMin;
+    this.checkInMin = opts.checkInMin ?? 0;
     this.hooks = hooks;
     try { this.jobs = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none yet */ }
     // A run that was going when the node stopped never finished.
     for (const j of this.jobs) for (const r of j.runs) if (r.status === 'running') { r.status = 'error'; r.summary = 'interrupted: Ankr stopped during this run'; }
     this.syncHeartbeat();
+    this.syncCheckin();
     this.save();
   }
 
@@ -233,6 +239,19 @@ export class Schedules {
     });
   }
 
+  /** The check-in job exists while checkInMin > 0 (after the heartbeat in the list). */
+  private syncCheckin() {
+    const ci = this.jobs.find((j) => j.builtin === 'checkin');
+    if (this.checkInMin <= 0) { if (ci) this.jobs = this.jobs.filter((j) => j !== ci); return; }
+    const when: When = { kind: 'every', minutes: this.checkInMin };
+    if (ci) { ci.when = when; ci.nextRun ??= Date.now() + this.checkInMin * 60_000; return; }
+    const at = this.jobs.findIndex((j) => j.builtin === 'heartbeat') + 1;
+    this.jobs.splice(at, 0, {
+      id: 'checkin', title: 'Check-in', prompt: '', when, notify: 'problems', threadId: 'sched-checkin', workspace: 'main',
+      createdAt: Date.now(), nextRun: Date.now() + this.checkInMin * 60_000, builtin: 'checkin', runs: [],
+    });
+  }
+
   heartbeat(): string[] {
     try { return heartbeatItems(readFileSync(this.heartbeatFile, 'utf8')); } catch { return []; }
   }
@@ -255,7 +274,7 @@ export class Schedules {
     return this.heartbeat();
   }
 
-  create(spec: { title: string; prompt: string; when: When; notify?: 'always' | 'problems'; workspace: string; createdIn?: string }): Job {
+  create(spec: { title: string; prompt: string; when: When; notify?: 'always' | 'problems'; workspace: string; createdIn?: string; deliver?: 'chat' }): Job {
     if (!spec.prompt.trim()) throw new Error('prompt is required: what to do each time, written to stand alone');
     const now = Date.now();
     const nextRun = firstRun(spec.when, now);
@@ -263,16 +282,19 @@ export class Schedules {
     const job: Job = {
       id, title: spec.title.trim().slice(0, 80) || 'Scheduled job', prompt: spec.prompt.trim(), when: spec.when, notify: spec.notify ?? 'always',
       threadId: `sched-${id}`, workspace: spec.workspace, createdAt: now, nextRun, createdIn: spec.createdIn, runs: [],
+      ...(spec.deliver === 'chat' && spec.createdIn ? { deliver: 'chat' as const } : {}),
     };
     this.jobs.push(job);
     this.save();
     return job;
   }
 
-  update(id: string, patch: { title?: string; prompt?: string; when?: When; notify?: 'always' | 'problems'; paused?: boolean }): Job {
+  update(id: string, patch: { title?: string; prompt?: string; when?: When; notify?: 'always' | 'problems'; paused?: boolean; deliver?: 'chat' | 'job' }): Job {
     const j = this.get(id);
     if (!j) throw new Error(`no scheduled job "${id}"`);
-    if (j.builtin && (patch.prompt || patch.when)) throw new Error('the heartbeat\'s checks live in HEARTBEAT.md (schedule watch/unwatch); its interval is heartbeatMin in node.json');
+    if (j.builtin === 'heartbeat' && (patch.prompt || patch.when)) throw new Error('the heartbeat\'s checks live in HEARTBEAT.md (schedule watch/unwatch); its interval is heartbeatMin in node.json');
+    if (j.builtin === 'checkin' && (patch.prompt || patch.when)) throw new Error('the check-in decides for itself what to bring up; its interval is proactive.checkInMin in node.json (pause it to stop it)');
+    if (patch.deliver === 'chat' && !j.createdIn) throw new Error('this job was not set up from a chat, so it has none to report into');
     const now = Date.now();
     let nextRun = j.nextRun;
     if (patch.when) nextRun = firstRun(patch.when, now);
@@ -283,6 +305,8 @@ export class Schedules {
     if (patch.prompt !== undefined) j.prompt = patch.prompt.trim() || j.prompt;
     if (patch.notify) j.notify = patch.notify;
     if (patch.when) j.when = patch.when;
+    if (patch.deliver === 'chat') j.deliver = 'chat';
+    else if (patch.deliver === 'job') delete j.deliver;
     j.nextRun = nextRun;
     if (patch.paused !== undefined) j.paused = patch.paused;
     this.save();
@@ -292,7 +316,8 @@ export class Schedules {
   delete(id: string) {
     const j = this.get(id);
     if (!j) throw new Error(`no scheduled job "${id}"`);
-    if (j.builtin) throw new Error('the heartbeat can\'t be deleted; set "heartbeatMin": 0 in node.json to turn it off, or empty HEARTBEAT.md');
+    if (j.builtin === 'heartbeat') throw new Error('the heartbeat can\'t be deleted; set "heartbeatMin": 0 in node.json to turn it off, or empty HEARTBEAT.md');
+    if (j.builtin) throw new Error('the check-in can\'t be deleted; pause it, or set "proactive": { "checkInMin": 0 } in node.json');
     this.jobs = this.jobs.filter((x) => x !== j);
     this.save();
   }
@@ -314,7 +339,7 @@ export class Schedules {
       }
       // Still busy with the previous run (or waiting on the user): skip this time.
       if (this.isRunning(j)) { this.save(); continue; }
-      void this.run(j, catchUp);
+      void this.run(j, catchUp, undefined, true).catch(() => {});
     }
   }
 
@@ -322,10 +347,16 @@ export class Schedules {
     return (j.builtin === 'heartbeat' && this.heartbeatProbing) || j.runs.some((r) => r.status === 'running');
   }
 
-  /** Run a job now (also "run now" from the UI or the agent). */
-  async run(j: Job, catchUpOf?: number, triggered?: string): Promise<JobRun | null> {
+  /** Run a job now (also "run now" from the UI or the agent). `auto`: it came due on its clock. */
+  async run(j: Job, catchUpOf?: number, triggered?: string, auto = false): Promise<JobRun | null> {
     if (this.isRunning(j)) throw new Error(`"${j.title}" is already running`);
     let prompt = triggered ?? j.prompt;
+    if (j.builtin === 'checkin') {
+      // Not every time: the node decides first (quiet hours, the user busy, nothing new), with no model call.
+      const plan = await this.hooks.checkin?.(j, auto) ?? { skip: 'no check-in hook' };
+      if ('skip' in plan) { this.save(); return null; }
+      prompt = plan.prompt;
+    }
     if (j.builtin === 'heartbeat') {
       const items = this.heartbeat();
       const probes = items.map(probeOf).filter((p): p is { host?: string; command: string } => !!p);
@@ -371,10 +402,14 @@ export class Schedules {
     const message = [
       `[${triggered !== undefined ? `Triggered run "${j.title}" (sent to Ankr's trigger API)` : `Scheduled job "${j.title}" (${describeWhen(j.when)})`}, run at ${localTime(at)}${catchUpOf ? `: a catch-up run, it was due at ${localTime(catchUpOf)} while this machine was asleep or Ankr was off` : ''}. This is an automated run: nobody is watching it live, so do not ask the user questions; make sensible assumptions and say what you assumed. Do not create, change or delete scheduled jobs from here unless the job says so.]`,
       prompt,
+      j.builtin === 'checkin' || j.deliver === 'chat' ? '' : 'If something needs the user (a decision, a problem to talk through), you may also start a conversation with them about it: reach_out.',
       j.notify === 'problems'
         ? 'Report only what needs the user\'s attention. If everything is fine, reply with exactly "NOTHING TO REPORT" followed by at most one line of detail.'
-        : 'Finish with a short report for the user. It is also sent as a notification, so put the key point in the first line.',
-    ].join('\n\n');
+        : j.deliver === 'chat' ? '' : 'Finish with a short report for the user. It is also sent as a notification, so put the key point in the first line.',
+      j.deliver === 'chat'
+        ? `Your final reply${j.notify === 'problems' ? ', when there is something to report,' : ''} is posted to the user in the chat this job was set up from, as your own message: write it to them directly (the reminder or follow-up itself), key point first.`
+        : '',
+    ].filter(Boolean).join('\n\n');
     const runId = `sched${at.toString(36)}${(this.n++).toString(36)}`;
     const run: JobRun = { runId, at, status: 'running', ...(catchUpOf ? { catchUp: true } : {}) };
     j.runs = [...j.runs, run].slice(-RUNS_KEPT);

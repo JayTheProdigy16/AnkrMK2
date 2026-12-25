@@ -1,6 +1,6 @@
 import { createContext, useContext, type Dispatch } from 'react';
 import { attach, place, rebalance, removePane, setRatio, paneIds, type Layout, type Dir } from './layout';
-import type { RunMetrics, WorkerResult, Task } from '../../server/types';
+import type { Notice, RunMetrics, WorkerResult, Task } from '../../server/types';
 
 let seq = 0;
 export const uid = (p = 'x') => `${p}${Date.now().toString(36)}${(seq++).toString(36)}`;
@@ -31,6 +31,8 @@ export interface Message {
   subRunId?: string;
   /** Which engine and model produced this reply (from the run's start event). */
   by?: { engine: string; model?: string; fallback?: boolean };
+  /** Ankr wrote this on its own (reach_out, a check-in, a reminder): where it came from. */
+  outreach?: string;
   ts: number;
 }
 
@@ -142,6 +144,8 @@ export interface State {
   archive: Archived[];
   /** Scheduled jobs: the time of the newest run the user has seen, per job id (for unread badges). */
   schedSeen?: Record<string, number>;
+  /** Ankr's messages (inbox notices) already put into chats here, by notice id. */
+  outreachSeen?: string[];
   /** Desktop Mode (panes you arrange) or Agentic Mode (the conversation has the screen). A view only. */
   mode?: 'desktop' | 'agentic';
 }
@@ -197,6 +201,10 @@ export type Action =
   | { type: 'reopen'; id: string }
   | { type: 'forgetArchived'; id: string }
   | { type: 'schedSeen'; job: string; at: number }
+  /** Ankr spoke first: its message goes into that chat (reopened from History, or a new one, not placed). Once per notice. */
+  | { type: 'outreach'; node: string; notice: Notice }
+  /** Bring a chat into view: focus it, placing it first if it isn't in its workspace's layout. */
+  | { type: 'show'; id: string }
   /** Switch between Desktop Mode and Agentic Mode (toggles without `mode`). */
   | { type: 'mode'; mode?: 'desktop' | 'agentic' }
   /** Agentic Mode: bring a pane in front on the stage, or send the one in front back (null). */
@@ -461,6 +469,30 @@ export function reducer(s: State, a: Action): State {
       const placed = placeIds(next, [pane.id], w.focus ?? undefined, undefined, true);
       return mapWs(placed, ws, (x) => agenticFocus(placed, pane, x));
     }
+    case 'outreach': {
+      const n = a.notice;
+      if (n.kind !== 'message' || !n.threadId || !n.text || s.outreachSeen?.includes(n.id)) return s;
+      const outreachSeen = [...(s.outreachSeen ?? []), n.id].slice(-300);
+      const msg: Message = { id: `o-${n.id}`, role: 'agent', text: n.text, outreach: n.source ?? 'Ankr', ts: n.at };
+      const add = (p: Pane): Pane => ({ ...p, messages: [...p.messages, msg] });
+      if (s.panes[n.threadId]) return { ...mapPane(s, n.threadId, (p) => (p.messages.some((m) => m.id === msg.id) ? p : add(p))), outreachSeen };
+      const archived = s.archive.find((x) => x.pane.id === n.threadId);
+      if (archived) {
+        const ws = s.workspaces.some((w) => w.id === archived.pane.ws) ? archived.pane.ws : s.activeWs;
+        const pane: Pane = { ...add(archived.pane), ws, status: 'idle', note: undefined, createdAt: Date.now() };
+        return { ...s, archive: s.archive.filter((x) => x !== archived), panes: { ...s.panes, [pane.id]: pane }, outreachSeen };
+      }
+      const ws = s.workspaces.find((w) => wsFolder(w) === n.workspace) ?? s.workspaces.find((w) => w.id === s.activeWs) ?? s.workspaces[0];
+      const pane = makePane({ id: n.threadId, ws: ws.id, title: n.chat ?? n.title, node: a.node, model: 'ankr', messages: [msg], createdAt: n.at });
+      return { ...s, panes: { ...s.panes, [pane.id]: pane }, outreachSeen };
+    }
+    case 'show': {
+      const p = s.panes[a.id];
+      if (!p) return s;
+      const w = s.workspaces.find((x) => x.id === p.ws);
+      const next = w?.layout && paneIds(w.layout).includes(a.id) ? mapWs(s, p.ws, (x) => selectPane(x, a.id)) : placeIds(s, [a.id], undefined, undefined, true);
+      return { ...mapWs(next, p.ws, (x) => agenticFocus(next, p, x)), activeWs: p.ws };
+    }
     case 'schedSeen':
       return { ...s, schedSeen: { ...(s.schedSeen ?? {}), [a.job]: Math.max(a.at, s.schedSeen?.[a.job] ?? 0) } };
     case 'forgetArchived':
@@ -514,3 +546,9 @@ export const useDispatch = () => useContext(DispatchCtx);
 let stateGetter: () => State | null = () => null;
 export const bindState = (get: () => State) => { stateGetter = get; };
 export const currentState = () => stateGetter();
+
+/** Arrow-key chat swapping: the chat it selects leaves the keyboard where it was (not in its
+ *  composer), so the next arrow press keeps swapping. Lasts just past the render it causes. */
+let keyboardHeldUntil = 0;
+export const holdKeyboard = () => { keyboardHeldUntil = Date.now() + 250; };
+export const keyboardHeld = () => Date.now() < keyboardHeldUntil;

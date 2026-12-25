@@ -1,6 +1,7 @@
 import { DictationLine, MicButton, useDictation } from './Dictation';
+import { markSpoken } from '../lib/voice';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useDispatch, uid, isBusy, type Pane, type Message, type Question } from '../lib/store';
+import { useDispatch, uid, isBusy, keyboardHeld, type Pane, type Message, type Question } from '../lib/store';
 import { answerQuestion, useConnected } from '../lib/nodes';
 import { followBottom } from '../lib/followBottom';
 import { md } from '../lib/markdown';
@@ -75,7 +76,7 @@ export function ChatPane({ pane, parentTitle, parentBusy, focused, maximized, ws
   useEffect(() => {
     // Keyboard and sidebar navigation can focus immediately. For a mouse press,
     // wait for the click so dragging to select text keeps the selection intact.
-    if (focused && !pointerFocus.current) input.current?.focus({ preventScroll: true });
+    if (focused && !pointerFocus.current && !keyboardHeld()) input.current?.focus({ preventScroll: true });
     pointerFocus.current = false;
   }, [focused]);
 
@@ -113,7 +114,11 @@ export function ChatPane({ pane, parentTitle, parentBusy, focused, maximized, ws
     const next = cur.trim() ? `${cur.replace(/\s*$/, '')} ${text}` : text;
     if (question) editAnswer({ text: next }); else draft(next);
   };
-  const dictation = useDictation(pane.node, appendSpoken, focused && !finishedWorker);
+  const talked = (text: string) => {
+    const cur = question ? reply.text : pane.draft;
+    sendText(cur.trim() ? `${cur.trim()} ${text}` : text, true);
+  };
+  const dictation = useDictation(pane.node, appendSpoken, focused && !finishedWorker, talked);
   const insert = (cmd: string) => {
     draft(cmd + ' ' + pane.draft.replace(/^\/[^\s]*\s*/, ''));
     input.current?.focus();
@@ -129,8 +134,9 @@ export function ChatPane({ pane, parentTitle, parentBusy, focused, maximized, ws
     if (!ok) setAnswerError(question.runId + ':' + question.id);
   };
 
-  const send = () => {
-    const text = value.trim();
+  const send = () => sendText(value);
+  function sendText(raw: string, spoken = false) {
+    const text = raw.trim();
     if ((!text && !reply.choices.length) || answering) return;
     if (!connected) { setOffline(true); return; }
     if (question) {
@@ -145,9 +151,10 @@ export function ChatPane({ pane, parentTitle, parentBusy, focused, maximized, ws
     const title = pane.title === 'New chat' ? autoTitle(text) : pane.title;
     d({ type: 'patchPane', id: pane.id, patch: { draft: '', title } });
     // Memory commands go to the node even mid-run; anything else steers the running agent.
+    if (spoken) markSpoken(pane.id);
     if (busy && !isMemoryCommand(text)) steer(d, pane, text, wsName);
     else run(d, { ...pane, title }, text, wsName);
-  };
+  }
 
   const suggestions = useMemo(
     () => (!question && !dismissed && pane.draft.startsWith('/') && !pane.draft.includes(' ') ? COMMANDS.filter((c) => c.cmd.startsWith(pane.draft)) : []),
@@ -314,7 +321,12 @@ const MessageView = memo(function MessageView({ m, paneId, ws }: { m: Message; p
   if (m.role === 'system') return <div className="sys">{m.text}</div>;
   if (m.role === 'user') return <div className="msg user"><div className="bubble">{m.text}</div></div>;
   return (
-    <div className={`msg agent${m.streaming ? ' streaming' : ''}`}>
+    <div className={`msg agent${m.streaming ? ' streaming' : ''}${m.outreach ? ' outreach' : ''}`}>
+      {m.outreach && (
+        <div className="msg-outreach" title="Ankr started this on its own. Reply to continue the conversation.">
+          <I.Bell /> Ankr reached out · {m.outreach} · {new Date(m.ts).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}
+        </div>
+      )}
       {m.reasoning && (
         <details className="reasoning" open={m.streaming && !m.text}>
           <summary>Reasoning · {m.reasoning.split(/\s+/).length} words</summary>

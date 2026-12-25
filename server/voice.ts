@@ -1,15 +1,17 @@
 /**
- * Speech on the node: transcription through a local whisper.cpp server (`whisper-server`, POST
+ * Speech on the node: transcription through a whisper.cpp server of the user's (`whisper-server`, POST
  * /inference), and speech out through the connected windows (the `speak` message; the browser
  * speaks it with speechSynthesis, or plays 24 kHz PCM / WAV audio).
  *
  * The transcription path follows autobot's app/local-services.js (MIT License, Copyright (c) 2026
- * Saad Kamal and Opensky contributors): a local endpoint only, never a hosted fallback; redirects
+ * Saad Kamal and Opensky contributors): the user's own endpoint only (this machine, or another of
+ * theirs such as a GPU box), never a hosted fallback; redirects
  * refused; 30 s per request; Whisper's stock hallucinations on silence ("you", "thank you",
  * "[BLANK_AUDIO]") read as nothing said.
  *
  * Where whisper-server is: $WHISPER_URL, else node.json "voice.whisperUrl", else
  * http://127.0.0.1:8178 (start it with e.g. `whisper-server -m ggml-base.en.bin --port 8178`).
+ * Dictation's clips reach it through a WhisperLine (one at a time, dropped clips left out).
  */
 
 export interface VoiceConfig {
@@ -77,6 +79,60 @@ export async function transcribe(audio: Buffer, opts: { cfg?: VoiceConfig; signa
   if (typeof data?.text !== 'string') throw new Error('Whisper sent no transcript');
   const text = data.text.replace(/\s+/g, ' ').trim();
   return NOTHING.test(text) ? '' : text;
+}
+
+/**
+ * What a clip is for: the text of a finished clip (final), a start on a pause that may end the
+ * clip (early), or a live preview while speaking (partial). Only finals must be answered.
+ */
+export type ClipKind = 'final' | 'early' | 'partial';
+
+interface Job { audio: Buffer; kind: ClipKind; owner: unknown; controller: AbortController; resolve: (t: string) => void; reject: (e: unknown) => void }
+
+/**
+ * The clips going to Whisper, one at a time. whisper-server works through its requests one by
+ * one, and a request the browser dropped (a partial overtaken by more speech, an early start the
+ * speaker talked through) would still be worked through before the clip that matters. So the
+ * clips wait here instead: a dropped clip that has not started is gone, finals and early starts go
+ * before previews, and a preview is replaced by its owner's next one.
+ */
+export class WhisperLine {
+  private waiting: Job[] = [];
+  private running = 0;
+  private run: (audio: Buffer, signal: AbortSignal) => Promise<string>;
+  private concurrency: number;
+  constructor(run: (audio: Buffer, signal: AbortSignal) => Promise<string>, concurrency = 1) { this.run = run; this.concurrency = concurrency; }
+
+  /** Clips waiting (not yet with Whisper). */
+  get length() { return this.waiting.length; }
+
+  submit(audio: Buffer, opts: { kind?: ClipKind; owner?: unknown; signal?: AbortSignal } = {}): Promise<string> {
+    const kind = opts.kind ?? 'final';
+    if (opts.signal?.aborted) return Promise.reject(new DOMException('dropped', 'AbortError'));
+    return new Promise((resolve, reject) => {
+      const job: Job = { audio, kind, owner: opts.owner, controller: new AbortController(), resolve, reject };
+      if (kind === 'partial') for (const old of this.waiting.filter((j) => j.kind === 'partial' && j.owner === job.owner)) this.drop(old);
+      opts.signal?.addEventListener('abort', () => this.drop(job), { once: true });
+      this.waiting.push(job);
+      this.next();
+    });
+  }
+
+  private drop(job: Job) {
+    const i = this.waiting.indexOf(job);
+    if (i >= 0) this.waiting.splice(i, 1);
+    job.controller.abort();
+    job.reject(new DOMException('dropped', 'AbortError'));
+  }
+
+  private next() {
+    while (this.running < this.concurrency && this.waiting.length) {
+      const i = this.waiting.findIndex((j) => j.kind !== 'partial');
+      const [job] = this.waiting.splice(i >= 0 ? i : 0, 1);
+      this.running++;
+      this.run(job.audio, job.controller.signal).then(job.resolve, job.reject).finally(() => { this.running--; this.next(); });
+    }
+  }
 }
 
 /** Is whisper-server answering? (Any HTTP answer from its address counts.) */

@@ -11,4 +11,14 @@ contextBridge.exposeInMainWorld('ankrShell', {
     return () => ipcRenderer.removeListener('ankr:mode', h);
   },
   setMode(mode) { ipcRenderer.send('ankr:setMode', mode === 'agentic' ? 'agentic' : 'desktop'); },
+  // Push to talk from any window (the Copilot key, through Plasma's shortcut service): down, up.
+  onTalk(cb) {
+    const h = (_e, state) => cb(state === 'down' ? 'down' : 'up');
+    ipcRenderer.on('ankr:talk', h);
+    return () => ipcRenderer.removeListener('ankr:talk', h);
+  },
+  // Notifications: come forward (one was clicked), ask for attention, unread count on the launcher.
+  focus() { ipcRenderer.send('ankr:focus'); },
+  attention() { ipcRenderer.send('ankr:attention'); },
+  setBadge(n) { ipcRenderer.send('ankr:badge', Math.max(0, Math.floor(Number(n) || 0))); },
 });

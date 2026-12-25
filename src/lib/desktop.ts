@@ -14,6 +14,14 @@ export interface AnkrShell {
   onMode(cb: (mode: 'agentic' | 'desktop' | 'toggle') => void): () => void;
   /** The UI is now in this mode: cover the screen, or give it back as it was. */
   setMode(mode: 'agentic' | 'desktop'): void;
+  /** Push to talk held (down) and let go (up), from any window: the Copilot key. Older shells lack it. */
+  onTalk?(cb: (state: 'down' | 'up') => void): () => void;
+  /** Bring the window forward (a notification was clicked). Older shells lack these three. */
+  focus?(): void;
+  /** Ask for attention without taking focus (the taskbar entry flashes). */
+  attention?(): void;
+  /** Unread notices on the app's launcher icon (0 clears it). */
+  setBadge?(n: number): void;
 }
 declare global { interface Window { ankrShell?: AnkrShell } }
 export const shell = (): AnkrShell | undefined => window.ankrShell;

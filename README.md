@@ -3,9 +3,9 @@
 Local-first, multi-pane workspace for AI agents, with an Agentic Mode that can take over the desktop.
 
 **Contents:** [What is Ankr?](#what-is-ankr) · [Quick start](#quick-start) · [Prerequisites](#prerequisites) ·
-[Install, develop, and build](#install-develop-and-build) · [Tests](#tests) · [Repository layout](#repository-layout) ·
+[New here? Start here](#new-here-start-here) · [How Ankr compares](#how-ankr-compares) · [Install, develop, and build](#install-develop-and-build) · [Tests](#tests) · [Repository layout](#repository-layout) ·
 [Architecture](#architecture) · [Sessions and history](#sessions-and-history) ·
-[Two modes: Desktop and Agentic](#two-modes-desktop-and-agentic) · [Voice](#voice-dictation-and-spoken-replies) ·
+[Two modes: Agentic first, Desktop as fallback](#two-modes-agentic-first-desktop-as-fallback) · [Voice](#voice-dictation-and-spoken-replies) ·
 [Agents and tools](#agents-and-tools) · [Your data](#your-data-one-folder) · [Engines](#engines) ·
 [Running a node on another machine](#running-a-node-on-another-machine) · [Node config reference](#node-config-reference) ·
 [Keys](#keys) · [Tests in detail](#tests-in-detail) · [Troubleshooting](#troubleshooting) ·
@@ -44,11 +44,12 @@ that only chats, and they want to watch and steer what it does.
 
 | | |
 |---|---|
-| Multi-pane work | Chats and workers side by side. The lead hands parts of a job to subagents, each in its own pane, and a reviewer checks each result before it counts (QC). |
+| The desktop | Agentic Mode takes over the screen — the primary way Ankr is meant to be used. On KDE Plasma (Wayland) the `desktop` tool lets agents see and drive your real windows, keys first. Linux only; Windows and macOS are not supported yet. |
 | Real tools | Workspace files, Bash in a Bubblewrap sandbox, web search and fetch, code search, git, long-running processes, and SSH to the machines you list. |
-| The desktop | Agentic Mode takes over the screen. On KDE Plasma the `desktop` tool lets agents see and drive your real windows, keys first. |
+| Multi-pane work | Desktop Mode (fallback): chats and workers side by side. The lead hands parts of a job to subagents, each in its own pane, and a reviewer checks each result before it counts (QC). |
 | Voice | Dictation into the composer through a local Whisper server, and replies read aloud. |
 | Scheduled work | Cron jobs, a heartbeat checklist, and a trigger API for cron, CI and alerts. Results reach your phone. |
+| Speaking first | Ankr starts conversations itself: reminders and follow-ups land in the chat that asked, check-ins bring up what is worth raising, and one inbox keeps every notice in sync across windows. |
 | Memory | Long-term memory files, a wiki and skills, kept in a git repo. Dream folds recent chats into it. |
 | Coding workers | Claude Code and Codex as subagents, only when you ask for them by name. |
 | Many nodes | One UI over several machines. Each node runs its own agents next to its own GPUs. |
@@ -59,8 +60,12 @@ OpenAI-compatible server on a usual port (8080, 8000, 11434, …) and the node f
 
 ## Quick start
 
+The public release lives on GitHub. The maintained, self-hosted source of truth is the
+private Gitea repo at `https://gitea.prodigy16.com/JayTheProdigy16/AnkrMK2.git` (mesh/VPN only);
+GitHub is synced from it.
+
 ```sh
-git clone https://gitea.prodigy16.com/JayTheProdigy16/AnkrMK2.git
+git clone https://github.com/JayTheProdigy16/AnkrMK2.git
 cd AnkrMK2
 npm install
 npm run dev     # UI on http://127.0.0.1:5173 + a local node (ankrd) on 127.0.0.1:7420
@@ -82,6 +87,57 @@ What's new is the computer around the chat:
 
 See [Two modes: Desktop and Agentic](#two-modes-desktop-and-agentic) for the details.
 
+## New here? Start here
+
+If you have never run a local AI agent before, here is the whole idea in one paragraph: Ankr is a
+workspace where an AI agent does real work on your own computer — writing and fixing code, checking
+your servers, researching and writing reports — using a model *you* run, not a cloud account. You
+talk to it in a chat; it uses tools (files, shell, web, SSH, your real windows) and hands parts of
+a job to subagents that work in parallel. Everything — chats, memory, config — stays in one folder,
+`~/ankr`, on your machine.
+
+To get oriented fast:
+
+1. **Install and run it** (Quick start above). You do not need a model to start: messages queue
+   until an engine appears, and the node finds local engines on its own within seconds.
+2. **Point an agent at this README.** Ask Ankr (or Claude Code / Codex in the repo) to read this
+   file and the [Node config reference](#node-config-reference) below, then have it check your
+   `~/ankr/node.json` and tell you what is missing. The docs are written so an agent can configure
+   Ankr from them alone.
+3. **Add an engine** if you have one: llama.cpp, Strata, NInfer, Basalt, or any OpenAI-compatible
+   server on a usual port. The node discovers it automatically; list it in `node.json` only if you
+   want to set an API key, roles, or concurrency.
+4. **Try one real job** — "check the disk on my server and tell me what is using space" — and watch
+   it split the work into subagents. That is the shape of everything else.
+
+New terms you will see: **node** (`ankrd`, one per machine), **engine** (your inference server),
+**orchestrator** (the lead agent in a chat), **subagent** (a worker it spawns), **QC** (a reviewer
+that checks a subagent's result before it counts), **workspace** (a folder a chat works in).
+
+## How Ankr compares
+
+Most agent harnesses — Cursor, Cline, Aider, Continue, OpenClaw, Hermes, and the coding-agent
+CLIs (Claude Code, Codex) — are single-agent tools built around one model, usually a cloud one,
+inside an editor or a terminal. Ankr is built differently on purpose:
+
+- **Your models, your machines.** Ankr runs entirely against local engines (llama.cpp, Strata,
+  NInfer, Basalt, any OpenAI-compatible server) and routes every request by priority across them.
+  No account, no cloud, no per-token bill — and it works offline.
+- **A team, not a single agent.** The orchestrator splits jobs into parallel subagents, each with
+  its own conversation, and a reviewer (QC) checks every result before it counts. Editor harnesses
+  hand you one agent and hope.
+- **It takes over the desktop.** Agentic Mode (KDE Plasma 6 / Wayland) puts the conversation on
+  screen and lets the agent see and drive your real windows — browser, terminal, apps — keys first.
+  Coding tools edit files; Ankr uses the computer.
+- **It works while you are away.** Scheduled jobs, a heartbeat checklist, and a trigger API run
+  agents on a schedule or from cron/CI/alerts, and Ankr reaches out when something is worth saying.
+  Most harnesses only exist while you are typing.
+- **Memory that carries over.** Chats, a wiki, skills, and decisions persist in `~/ankr` and are
+  reloaded into context — the agent remembers your machines, preferences, and past work instead of
+  starting from zero every session.
+- **Multi-machine by design.** One node per machine, one WebSocket per node, SSH to the hosts you
+  list. It is a homelab tool as much as a coding tool.
+
 ## Prerequisites
 
 - **Node.js >= 24** (`engines` in `package.json`). The bundled node daemon
@@ -98,7 +154,16 @@ See [Two modes: Desktop and Agentic](#two-modes-desktop-and-agentic) for the det
 - Only for Agentic Mode on the desktop itself: KDE Plasma 6 on Wayland,
   [Cua Driver](https://github.com/trycua/cua), and Nix to build Cua's KWin helper
   (`desktop/kwin-helper/install.sh`). The desktop app's launcher (`desktop/ankr`) uses
-  Electron from nixpkgs, or any `electron` on PATH. Everything else runs on any Linux.
+  Electron from nixpkgs, or any `electron` on PATH. Everything else runs on any Linux. Windows and macOS are not supported yet (see Platform support).
+
+**Platform support.** Ankr is developed and tested on Linux. The node, the web UI and the agents run on any
+Linux; the workspace sandbox needs Bubblewrap, which is Linux-only. The deep desktop integration (Agentic Mode
+as the computer's own mode, Super+A from any app, push-to-talk, and the `desktop` tool that sees and drives your
+real windows) is built for **KDE Plasma 6 on Wayland**, through Cua Driver and Cua's KWin helper. Other Linux
+desktops (GNOME, other Wayland compositors, X11) get Agentic Mode inside the Ankr window, but not the
+desktop-wide features; driving real windows there is untested. **Windows and macOS are not supported yet.**
+Whether and how they will be is still open, so treat any attempt there as experimental. Cua Driver supports
+them upstream, but Ankr's launcher, sandbox and desktop glue do not.
 
 Environment variables are all optional; [`.env.example`](.env.example) lists each one with its
 default. Most settings live in `node.json` instead (see [Node config reference](#node-config-reference)).
@@ -166,9 +231,12 @@ Ankr stores desktop state and model history separately.
 
 If no engine is up, a message is still sent: the node queues it ("no engine running") and starts it when an engine comes up. There is no mock backend.
 
-## Two modes: Desktop and Agentic
+## Two modes: Agentic first, Desktop as fallback
 
-Ankr shows your work in one of two modes. In **Desktop Mode** you arrange chats and workers in panes. In **Agentic Mode** the conversation has the screen, and the agent's work is shown beside it as it happens. Switch with **Super+A** or **Alt+A**, with **Agentic** in the top bar or **Desktop** at the top right, or from the `Ctrl+K` palette. A mode is only a view: runs, workers and the pane layout carry on unchanged, and the mode you used last comes back after a reload. The layout is inspired by [Veda](https://github.com/vahmoh/Veda)'s Agentic Mode. The code is Ankr's own; nothing is copied from Veda.
+**Agentic Mode is how Ankr is meant to be used, and where development goes first.** The conversation has the
+screen, and the agent's work is shown beside it as it happens. **Desktop Mode** (classic panes you arrange yourself)
+stays as a fallback for when you want direct, manual control over several chats and workers at once. It works and
+is kept working, but new features land in Agentic Mode first. Switch with **Super+A** or **Alt+A**, with **Agentic** in the top bar or **Desktop** at the top right, or from the `Ctrl+K` palette. A mode is only a view: runs, workers and the pane layout carry on unchanged, and the mode you used last comes back after a reload. The layout is inspired by [Veda](https://github.com/vahmoh/Veda)'s Agentic Mode. The code is Ankr's own; nothing is copied from Veda.
 
 Agentic Mode moves between three layouts:
 
@@ -204,24 +272,45 @@ In the desktop app (`desktop/ankr`), Agentic Mode is the computer's own mode. De
 
 ## Voice: dictation and spoken replies
 
+**Getting voice working** (five minutes):
+
+1. Install `whisper-server` (whisper.cpp) and download a model, e.g. `ggml-base.en.bin` (CPU) or
+   `ggml-large-v3-turbo.bin` (GPU — much faster).
+2. Start it: `whisper-server -m ggml-base.en.bin --port 8178` (the default Ankr looks for).
+   On another machine of yours, point `voice.whisperUrl` in `node.json` (or `WHISPER_URL`) at it.
+3. In Ankr, click the mic in a chat composer and talk. The live preview appears above the composer;
+   the finished words land in the composer for you to edit — nothing is sent by itself.
+4. Optional: set `voice.language` (e.g. `"en"`) to skip slow, sometimes wrong auto-detection.
+   Push-to-talk is **Ctrl+Shift+Space** in a focused chat, plus a global Copilot-key shortcut on
+   KDE Plasma only.
+
+Details:
+
 - **Dictation.** Click the mic in a chat's composer and talk, then click again to stop. Or hold
-  **Ctrl+Shift+Space** in the focused chat to talk while it is held. What you say shows above the
+  **Ctrl+Shift+Space** in the focused chat to talk while it is held. (KDE Plasma only: there is also a
+  global push-to-talk shortcut — the Copilot key, or "Ankr: Push to talk (hold)" in System Settings → Shortcuts.) What you say shows above the
   composer as it is understood. The finished words go into the composer for you to edit and send;
   nothing is sent by itself. The ring around the mic shows the input level.
-- **Where the speech goes.** Dictation uses the node's own Whisper: a whisper.cpp server on the node's
-  machine, e.g. `whisper-server -m ggml-base.en.bin --port 8178`. Set `WHISPER_URL` or
-  `voice.whisperUrl` in `node.json` to use another address, and `voice.language` for another
-  language (default: detected). The audio goes from the browser to the node and from the node to
-  Whisper, nowhere else. Each request has 30 seconds.
+- **Where the speech goes.** Dictation uses the node's Whisper: a whisper.cpp server, by default
+  on the node's machine (`whisper-server -m ggml-base.en.bin --port 8178`). It can be on any
+  machine of yours the node reaches, such as a GPU box: set `voice.whisperUrl` in `node.json` (or
+  `WHISPER_URL`) to its address. A GPU build with `ggml-large-v3-turbo.bin` answers a sentence
+  in a fraction of a second; base.en on a laptop CPU takes seconds. Set `voice.language` (e.g.
+  `"en"`): detecting the language on short clips is slower and sometimes picks the wrong one. The
+  audio goes from the browser to the node and from the node to Whisper, nowhere else. Each request
+  has 30 seconds.
 - **How it listens.** Speech is told from silence against a noise floor learned from the last
   second. A short pause sends the clip at once, and clips of one sentence are joined. Whisper also
   starts early: on a short pause, and every 300 ms of speech for the live preview. So the text is
-  there soon after you stop.
+  there soon after you stop. The node sends Whisper one clip at a time: a preview or early start
+  the window no longer wants is dropped before it reaches Whisper, and a finished clip goes ahead
+  of previews, so its text never waits behind them.
 - **Replies out loud.** In **Resources** → **Voice**, *Read replies aloud* speaks each chat's final
   answer with this machine's speech voices. Pick the voice there; the setting is this window's own.
 - **Agent tools.** `speak` says something, or plays a WAV from the workspace, through the open Ankr
   windows; agents use it when you ask to hear something. `transcribe` turns an audio file in the
-  workspace into text, and is offered while Whisper answers (checked every 5 minutes).
+  workspace into text, and is offered while Whisper answers (checked every 5 minutes, and every 20
+  seconds while it does not answer, so a Whisper that starts after the node is found soon).
 - The audio path is ported from autobot's local Whisper path (MIT, Saad Kamal and Opensky contributors):
   its audio worklet (20 ms PCM16 blocks), voice detection with early transcription, utterance
   queue and reply speaker.
@@ -407,14 +496,14 @@ Ask in plain words, and the orchestrator sets it up with its `schedule` tool:
 
 - *"Every morning at 8, check server1 for failed services and pending updates"*: a repeating job (cron, local time).
 - *"Every 30 minutes, check that gpubox is still serving the model; only tell me if it isn't"*: notifies only on problems.
-- *"Remind me Friday at 5 to rotate the VPN key"*: a one-off.
+- *"Remind me Friday at 5 to rotate the VPN key"*: a one-off. It comes back **in the chat you asked in**, as Ankr's message.
 - *"Keep an eye on disk space on server1"*: a **heartbeat** check, with no fixed time.
 
 Each run is a normal orchestrator run (subagents, SSH, memory) in the job's **own chat**, at background
 priority so your own work goes first. Runs are automated: the agent can't ask you questions mid-run, so
 it states its assumptions instead. Jobs set to "problems" stay quiet unless something needs you.
-A run with something to report raises a **desktop notification**; click it to open the job's chat.
-You can reply in that chat to follow up.
+A run with something to report goes to your [inbox](#the-inbox-and-notifications); open it to get to the
+job's chat. You can reply in that chat to follow up.
 
 The **Scheduled** section of the sidebar lists the jobs and the heartbeat, with their next run, last
 result (green ok, amber needs you, red failed) and a badge for unread results. Hover a row for
@@ -433,19 +522,67 @@ and a failure that doesn't change is reported once, then again after 12 hours. D
 fuller than `diskWarnPct` (policy, default 90%) are reported the same way, with no line needed. The
 Resources pane shows them.
 
-### Notifications when no window is open
+### Ankr reaches out
 
-Results of scheduled jobs, the heartbeat and triggered runs reach you without Ankr open:
+Ankr doesn't only answer. It can start a conversation itself, and when it does, a new chat appears in
+the sidebar with its message (marked *Ankr reached out*) and you get a notification. Reply there and
+the conversation goes on like any other, with its message in view. Three things make it speak first:
+
+- **Reminders and follow-ups.** *"Remind me at 3 to call the dentist"* or *"check back on the build
+  tomorrow"* is a one-off job whose report is posted **into the chat you asked in**, as Ankr's own
+  message. (Recurring jobs keep their own chat under Scheduled. Either can be changed: the `schedule`
+  tool's `deliver` is `chat` or `job`.) When Ankr promises to follow up on something, it schedules it.
+- **Automated runs** (scheduled jobs, the heartbeat, triggered runs) can call `reach_out` when
+  something needs a conversation rather than a report: *"/var on server1 is 93% full. Shall I clear
+  the old docker images (about 40 GB)?"* That opens its own chat instead of the job's.
+- **The check-in** (under Scheduled). Every `proactive.checkInMin` minutes (default 180) Ankr looks
+  over your recent chats, memory and scheduled results for **one** thing worth bringing up, such as
+  work left half done, a date you mentioned, or a finding you'd want. If it finds one, it starts a chat
+  about it. The bar is high, and most check-ins end quietly. It does not repeat what it already raised,
+  and lets it be if you didn't reply. The node decides first, with no model call, whether to look at
+  all. It waits during quiet hours (22:00–08:00 when none are set), while you're in a conversation (a message in the last 10
+  minutes), and when nothing new has happened since its last look (it still looks once a day). It
+  sends at most `proactive.maxPerDay` messages a day (default 3). **Run now** always looks.
+  `"proactive": { "checkInMin": 0 }` turns it off; pausing it in the sidebar works too.
+
+### The inbox and notifications
+
+Everything Ankr tells you is a **notice** in one inbox, kept on the node (`~/ankr/notices.json`), so
+every window shows the same list and what you read in one is read in all. The bell (top of the
+sidebar, or beside Ankr's name in Agentic Mode) shows the unread count and opens the list. There are
+four kinds: **messages** Ankr started, **results** of scheduled and triggered runs, **questions** an
+agent is waiting for you to answer, and **alerts** about the node (an engine down and another
+standing in). Opening one opens its chat. Looking at a chat marks what's about it as read, and an
+answered question clears itself. Chats with unread notices carry a badge in the sidebar, and the tab
+title (and the desktop app's launcher icon) shows the count.
+
+In the window, a new notice shows as a toast. You get no toast for the chat you're looking at, and a
+system notification while the window is behind others. Beyond the window, the node pushes notices out:
 
 ```json
-"notify": { "ntfy": "https://ntfy.sh/your-private-topic", "webhook": "https://…", "desktop": "auto" }
+"notify": {
+  "ntfy": { "url": "https://ntfy.sh/your-private-topic", "when": "away" },
+  "webhook": "https://…",
+  "desktop": "auto",
+  "quietHours": "22:00-07:00",
+  "link": "https://ankr.your-tailnet.ts.net"
+}
 ```
 
-- **ntfy**: a push to your phone (install the ntfy app and subscribe to the topic). It also accepts
-  `{ "url": "…", "token": "…" }` for a protected server.
-- **webhook**: a JSON POST (`title`, `body`, `urgent`, `job`, `status`) for Home Assistant, Slack and so on.
-- **desktop**: a popup from the node itself. `"auto"` (default) only does this while no Ankr window is
-  connected, since an open window notifies on its own.
+- **ntfy**: a push to your phone (install the ntfy app and subscribe to the topic; a plain topic URL
+  works too, and `token` for a protected server). With `"when": "away"` (the default) it pushes only
+  while you're not at an Ankr window (no input for 5 minutes, or none open), or when something is
+  urgent. `"always"` pushes every notice.
+- **webhook**: a JSON POST for Home Assistant, Slack and so on, for every notice at once: `title`,
+  `body`, `urgent`, `kind`, `link`, `threadId`, and for results `job`, `run` and `status`.
+- **desktop**: a popup from the node itself, which opens the chat when clicked. `"auto"` (default) shows
+  one only while no Ankr window is connected, since an open window notifies on its own. Alerts about
+  the node always pop up.
+- **quietHours**: local time, and may cross midnight. Inside it only urgent notices are pushed. The
+  rest wait, and when quiet hours end you get **one digest** of whatever is still unread. The
+  check-in doesn't run during quiet hours either.
+- **link**: the address you open Ankr at from your phone. A push then opens the chat it's about. Without
+  it, desktop popups link to this node's own UI and phone pushes carry no link.
 
 ### Starting runs from outside: the trigger API
 
@@ -471,6 +608,7 @@ Everything that makes your Ankr *yours* lives in **`~/ankr`**. Set `ANKR_HOME` t
 |---|---|
 | `node.json` | node config: engines, SSH hosts, policy, workers. `~/.config/ankr/node.json` is a link to it. |
 | `schedules.json`, `HEARTBEAT.md` | scheduled jobs and their recent results; the heartbeat's standing checks |
+| `notices.json` | the inbox: what Ankr told you and whether you've read it |
 | `memory/` | long-term memory (SOUL, USER, MEMORY, wiki, skills), a git repo with its full history |
 | `recovery/` | bounded event journals and resumable native worker checkpoints |
 | `threads/` | every chat's model-side history, plus saved subagent conversations (`<chat>.runs/`) |
@@ -513,6 +651,12 @@ label, URL or port:
   `"fallback": false` to wait instead. A pool that is unset or empty means any engine.
 - Edits apply within seconds, with no restart.
 
+
+Strata, NInfer and Basalt are public projects by the same author. The author's own daily driver is
+**FTL**, a personal fork of Basalt — if you run FTL, Ankr talks to it as a Basalt engine (same
+`/health`, `/metrics`, `/slots` endpoints).
+
+Strata, NInfer and Basalt are public projects by the same author; Ankr speaks their health, status and metrics endpoints natively (see the table below).
 
 Engines are found automatically in two ways: on any port a process named like an engine (`ninfer`, `llama-server`, `strata`, `vllm`, …) is listening on, and on local ports 8080–8090, 8000–8010, 1234, 5000, 5001, 11434 and 30000. To list one explicitly, or to give it an API key, edit `~/ankr/node.json`:
 
@@ -572,12 +716,13 @@ keys apply when the node restarts. `ANKR_HOST`, `ANKR_PORT` and `ANKR_TOKEN` ove
 | `searxng`, `search` | built-in engines | The SearXNG address(es) and the built-in metasearch (details under [Execution settings](#execution-settings)): `search.engines`, `search.searxng`, `search.timeoutS` (6), `search.cacheMin` (10). |
 | `memory` | all on | `dream` (true), `dreamIntervalH` (2), `archive` (true). |
 | `heartbeatMin` | `30` | Minutes between heartbeat checks; `0` turns it off. |
-| `notify` | `desktop: "auto"` | `ntfy` (a topic URL, or `{ url, token }`), `webhook`, `desktop` (`auto`, `true`, `false`). |
+| `notify` | `desktop: "auto"` | `ntfy` (a topic URL, or `{ url, token, when }` with `when` `away` (default) or `always`), `webhook`, `desktop` (`auto`, `true`, `false`), `quietHours` (e.g. `"22:00-07:00"`), `link` (Ankr's address for links in pushes). See [The inbox and notifications](#the-inbox-and-notifications). |
+| `proactive` | check-ins on | `checkInMin` (180; `0` turns check-ins off; applies on restart), `maxPerDay` (3). See [Ankr reaches out](#ankr-reaches-out). |
 | `hooks` | none | `runEnd` and `toolDone` shell commands, given `ANKR_*` variables. |
 | `triggers` | generated | `token` for `POST /api/trigger`. |
 | `ssh` | none | `hosts`: alias → `"user@host:port"` or `{ host, user, port, identityFile, note }`. See [SSH](#ssh). |
 | `workers` | offered when signed in | `claude` and `codex`: `enabled`, `bin`, `model`, `maxTurns`, `timeoutMin` (60), `maxConcurrent` (3), `args`. |
-| `voice` | Whisper at `http://127.0.0.1:8178` | `whisperUrl` (`$WHISPER_URL` wins), `language` (`auto`). See [Voice](#voice-dictation-and-spoken-replies). |
+| `voice` | Whisper at `http://127.0.0.1:8178` | `whisperUrl` (`$WHISPER_URL` wins; another machine's address works), `language` (`auto`; set it, e.g. `"en"`). See [Voice](#voice-dictation-and-spoken-replies). |
 | `desktop` | off | Turns on real windows and the desktop tool: `driver` (path to `cua-driver`; else `$ANKR_CUA_DRIVER` or PATH), `wayland` (true under Wayland), `hideApps` (apps left off the shelf), `remote` (`false`: only UIs on this machine see the desktop). |
 
 ## Keys
@@ -630,8 +775,10 @@ Each run saves a manifest, request timings, scores and per-task summaries under 
 - **The desktop tool says input is unavailable.** Cua's KWin helper isn't loaded. Run
   `desktop/kwin-helper/install.sh`, and run it again after every KWin upgrade. Run
   `cua-driver kwin-capture on` once for exact window pictures.
-- **Dictation says there is no Whisper server.** Start `whisper-server` on the node's machine (port
-  8178), or point `WHISPER_URL` at it. A browser opened from another machine over plain http may not
+- **Dictation says there is no Whisper server.** Start `whisper-server` (port 8178) on the node's
+  machine or the one `voice.whisperUrl` names, and check that the node can reach that port (a
+  firewall on the Whisper machine has to let it in). Run it as a service that restarts, so it is
+  there after a reboot. A browser opened from another machine over plain http may not
   get the microphone at all: browsers allow it only on https or localhost.
 - **Where to look.** The node logs to `~/ankr/ankrd.log` when the desktop app or a self-restart
   starts it, and to the terminal under `npm run dev`. The model-side history of each chat is in

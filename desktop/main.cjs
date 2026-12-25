@@ -2,7 +2,7 @@
 // from one origin; this starts ankrd if it isn't running (detached, so agent runs outlive the
 // window) and remembers the window's size and fullscreen state.
 const { app, BrowserWindow, Menu, shell, ipcMain, globalShortcut } = require('electron');
-const { spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -107,6 +107,10 @@ function applyMode(next) {
   }
 }
 ipcMain.on('ankr:setMode', (e, next) => { if (win && e.sender === win.webContents) applyMode(next === 'agentic' ? 'agentic' : 'desktop'); });
+// Notifications from the UI: come forward when one is clicked; flash the taskbar entry; unread on the launcher.
+ipcMain.on('ankr:focus', (e) => { if (!win || e.sender !== win.webContents) return; if (win.isMinimized()) win.restore(); win.show(); win.focus(); });
+ipcMain.on('ankr:attention', (e) => { if (win && e.sender === win.webContents && !win.isFocused()) win.flashFrame(true); });
+ipcMain.on('ankr:badge', (e, n) => { if (win && e.sender === win.webContents) app.setBadgeCount(Math.max(0, Math.floor(Number(n) || 0))); });
 
 /** Ask the UI for a mode. Super+A while Agentic Mode is behind another window brings it back first. */
 function requestMode(want) {
@@ -184,6 +188,49 @@ app.on('second-instance', (_e, argv) => {
   win.focus();
 });
 
+// ───────── Push to talk from any window (the Copilot key) ─────────
+// Plasma owns global keys on Wayland. Its shortcut service (KGlobalAccel) reports a key's press and
+// its release, which holding to talk needs; the portal's shortcuts in Electron report only a press.
+// The action shows in System Settings → Shortcuts as "Ankr: Push to talk (hold)", where its key can
+// be changed. Default: the Copilot key, which sends Meta+Shift+F23 and which Plasma reads as
+// Meta+Shift+Touchpad Off (keymaps before xkeyboard-config's Copilot support: Meta+Shift+F23).
+// Held, the UI dictates into the composer that has push to talk (Agentic Mode's field, or the chat
+// in focus), and the window comes forward so the words can be seen.
+const TALK = ['ankr', 'push-to-talk', 'Ankr', 'Push to talk (hold)'];
+const META_SHIFT = 0x10000000 | 0x02000000;
+const TALK_KEYS = [META_SHIFT | 0x01000112 /* Key_TouchpadOff */, META_SHIFT | 0x01000046 /* Key_F23 */];
+const talkId = `[${TALK.map((s) => `'${s}'`).join(', ')}]`;
+const accel = (method, ...args) => new Promise((resolve, reject) => execFile('gdbus', ['call', '--session', '--dest', 'org.kde.kglobalaccel', '--object-path', '/kglobalaccel', '--method', `org.kde.KGlobalAccel.${method}`, ...args], { timeout: 5000 }, (e, out) => (e ? reject(e) : resolve(out))));
+let talkWatch = null;
+let quitting = false;
+async function pushToTalk() {
+  if (!/KDE/i.test(process.env.XDG_CURRENT_DESKTOP || '') || quitting) return;
+  const keys = `[${TALK_KEYS.map((k) => `([${k}, 0, 0, 0],)`).join(', ')}]`;
+  try {
+    await accel('doRegister', talkId);
+    await accel('setShortcutKeys', talkId, keys, 'uint32 1'); // the defaults (IsDefault)
+    await accel('setShortcutKeys', talkId, keys, 'uint32 2'); // present; the user's own keys win (SetPresent)
+  } catch (e) { console.error(`[ankr] push to talk: Plasma's shortcut service did not take it (${e.message.split('\n')[0]})`); return; }
+  const p = (talkWatch = spawn('gdbus', ['monitor', '--session', '--dest', 'org.kde.kglobalaccel', '--object-path', '/component/ankr'], { stdio: ['ignore', 'pipe', 'ignore'] }));
+  let buf = '';
+  p.stdout.setEncoding('utf8').on('data', (d) => {
+    buf += d;
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const l of lines) {
+      if (!l.includes("'push-to-talk'")) continue;
+      if (l.includes('globalShortcutPressed')) talk('down');
+      else if (l.includes('globalShortcutReleased')) talk('up');
+    }
+  });
+  p.on('exit', () => { if (talkWatch === p && !quitting) setTimeout(pushToTalk, 5000); });
+}
+function talk(state) {
+  if (!win) return;
+  if (state === 'down' && !win.isFocused()) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+  win.webContents.send('ankr:talk', state);
+}
+
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   const up = await ensureNode();
@@ -196,8 +243,15 @@ app.whenReady().then(async () => {
   } catch (e) { console.error(`[ankr] global shortcut: ${e.message}`); }
   const want = asked(process.argv);
   if (want) win.webContents.once('did-finish-load', () => requestMode(want === 'toggle' ? 'agentic' : want));
+  void pushToTalk();
 });
 
 // Closing the window quits the app; ankrd keeps running (and with it, any agent work).
 app.on('window-all-closed', () => app.quit());
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+  quitting = true;
+  talkWatch?.kill();
+  // The key is let go while Ankr is closed, instead of being held for nobody.
+  if (talkWatch) try { execFileSync('gdbus', ['call', '--session', '--dest', 'org.kde.kglobalaccel', '--object-path', '/kglobalaccel', '--method', 'org.kde.KGlobalAccel.setInactive', talkId], { timeout: 2000 }); } catch { /* not fatal */ }
+});

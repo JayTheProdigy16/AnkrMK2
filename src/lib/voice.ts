@@ -83,10 +83,30 @@ export class NoiseFloor {
  * Unlike a voice command, dictation is never dropped for being long: there is no segment limit.
  */
 export class VoiceQueue {
-  private segments: { promise: Promise<string>; controller: AbortController }[] = [];
+  private segments: { promise: Promise<string>; controller: AbortController; text?: string; guess: string; error?: unknown }[] = [];
   private waiter?: { resolve: (v: null) => void; promise: Promise<null> };
+  private changed?: () => void;
+  private failed?: (e: Error) => void;
+  /**
+   * `changed`: a clip's text came in (heard() has more that is sure). `failed`: one clip of an
+   * utterance could not be transcribed; the utterance keeps the others' words (it fails as a whole
+   * only when none of its clips came back).
+   */
+  constructor(changed?: () => void, failed?: (e: Error) => void) { this.changed = changed; this.failed = failed; }
   /** Clips waiting; past this, no early or partial transcriptions are started (Whisper is busy). */
   get full() { return this.segments.length >= 4; }
+  /**
+   * What this utterance's clips said so far: `sure`, the clips whose text is in, in order up to the
+   * first that is still with Whisper; `guess`, the live previews of the clips after it.
+   */
+  heard(): { sure: string; guess: string } {
+    const sure: string[] = [], guess: string[] = [];
+    for (const s of this.segments) {
+      if (s.text !== undefined && !guess.length) sure.push(s.text.trim());
+      else guess.push((s.text ?? s.guess).trim());
+    }
+    return { sure: sure.filter(Boolean).join(' '), guess: guess.filter(Boolean).join(' ') };
+  }
   /** Speech resumed: the waiting collect gives way to the next one. */
   resume() {
     if (!this.waiter) return false;
@@ -94,23 +114,35 @@ export class VoiceQueue {
     this.waiter = undefined;
     return true;
   }
-  async collect(run: (signal: AbortSignal) => Promise<string>, controller = new AbortController()): Promise<string | null> {
+  /** `guess`: the clip's live preview, shown until its own text is in. */
+  async collect(run: (signal: AbortSignal) => Promise<string>, controller = new AbortController(), guess = ''): Promise<string | null> {
     let resolve!: (v: null) => void;
     const waiter = { promise: new Promise<null>((r) => { resolve = r; }), resolve };
     this.waiter = waiter;
-    const promise = Promise.resolve().then(() => { controller.signal.throwIfAborted(); return run(controller.signal); });
-    this.segments.push({ promise, controller });
+    const segment = { controller, guess } as VoiceQueue['segments'][number];
+    // A clip that fails counts as nothing said, so the clips around it keep their words. Dropped
+    // (cleared, aborted) is different: that rejects, and the collect waiting on it gives way.
+    segment.promise = Promise.resolve()
+      .then(() => { controller.signal.throwIfAborted(); return run(controller.signal); })
+      .catch((e) => { if (controller.signal.aborted) throw e; segment.error = e; return ''; });
+    this.segments.push(segment);
+    segment.promise.then((t) => { if (this.segments.includes(segment)) { segment.text = t; this.changed?.(); } }, () => {});
+    let texts: string[] | null;
     try {
-      const texts = await Promise.race([Promise.all(this.segments.map((s) => s.promise)), waiter.promise]);
-      if (this.waiter !== waiter || !texts) return null;
-      this.waiter = undefined;
-      this.segments = [];
-      return texts.map((t) => t.trim()).filter(Boolean).join(' ');
+      texts = await Promise.race([Promise.all(this.segments.map((s) => s.promise)), waiter.promise]);
     } catch (e) {
       if (this.waiter !== waiter) return null;
       this.clear();
       throw e;
     }
+    if (this.waiter !== waiter || !texts) return null;
+    this.waiter = undefined;
+    const done = this.segments;
+    this.segments = [];
+    const errors = done.filter((s) => s.error).map((s) => s.error as Error);
+    if (errors.length && errors.length === done.length) throw errors[0];
+    if (errors.length) this.failed?.(errors[0]);
+    return texts.map((t) => t.trim()).filter(Boolean).join(' ');
   }
   clear() {
     this.resume();
@@ -120,12 +152,21 @@ export class VoiceQueue {
   }
 }
 
-type Recognize = (wavBase64: string, signal: AbortSignal) => Promise<string>;
+/** A clip to text. `kind`: what it is for (final, an early start on a pause, a live partial). */
+type Recognize = (wavBase64: string, signal: AbortSignal, kind: 'final' | 'early' | 'partial') => Promise<string>;
 
 /**
  * Speech from 20 ms blocks: 4 loud blocks in a row start an utterance (with the 280 ms before it
  * kept), a pause ends a clip. Whisper starts early, on a short pause (if the pause ends the clip,
  * its text is ready sooner), and every 300 ms of speech for a live partial transcript.
+ *
+ * Held (push to talk), everything is speech until release, but a real pause still ends a clip once
+ * something was said in it: each sentence is transcribed whole as soon as it is over, so the
+ * preview turns into the finished words while the key is still held, instead of one long clip
+ * (whose preview stopped growing) transcribed only at release.
+ *
+ * The preview (`partial`) is `sure`, the finished clips' own text, and `guess`, the live partial of
+ * the clip being spoken: Whisper on audio cut mid-word, whose last words are often wrong.
  */
 export class Speech {
   floor = new NoiseFloor();
@@ -134,29 +175,63 @@ export class Speech {
   private quiet = 0;
   private active = false;
   private held = false;
+  /** Something loud in this clip (a held clip ends on a pause only then). */
+  private heard = false;
+  /** The loudest block of this clip (RMS): a held clip of only room noise is not worth sending. */
+  private peak = 0;
+  /** Clips sent during this hold. */
+  private heldClips = 0;
+  /** Speaking blocks since the last live partial was started. */
   private partialBlocks = 0;
   private attempts = 0;
+  /** The newest live text of the clip being spoken (a partial, or the early start's text at a pause),
+   *  and how many blocks of the clip it covers: older audio never replaces newer text. */
+  private live = '';
+  private liveBlocks = 0;
+  /** What the preview last showed, so an unchanged one is not sent again. */
+  private shown = '\0';
   private pending?: { controller: AbortController; result: Promise<string | void>; timeout?: unknown };
   private partialRequest?: { controller: AbortController };
-  readonly queue = new VoiceQueue();
+  readonly queue = new VoiceQueue(() => this.preview(), (e) => this.hooks.error?.(e));
   /** Blocks of quiet that end a clip. */
   pauseBlocks = 13;
+  /** Blocks of quiet that end a clip while held: a real pause between sentences, not a breath. */
+  heldPauseBlocks = 25;
+  /** Longest clip (in blocks) a live partial is asked for: each one sends the clip so far again.
+   *  A clip this long ends at the next gap between words (the utterance goes on in a new clip). */
+  partialMaxBlocks = 500;
+  /** Longest clip in blocks (30 s): cut here even mid-word, and carried on at once. */
+  maxBlocks = 1500;
   private recognize: Recognize;
-  private hooks: { start?: () => void; partial?: (text: string) => void; final: (text: string) => void; error?: (e: Error) => void };
+  private hooks: { start?: () => void; partial?: (sure: string, guess: string) => void; final: (text: string) => void; error?: (e: Error) => void };
   constructor(recognize: Recognize, hooks: Speech['hooks']) { this.recognize = recognize; this.hooks = hooks; }
 
-  /** Push-to-talk: everything until release() is speech, whatever the noise floor says. */
-  hold() { this.held = true; if (!this.active) this.begin([]); }
-  /** Released: the clip so far is the end of the utterance. */
-  release() { this.held = false; if (this.active && this.parts.length) this.submit(); }
+  /** Push-to-talk: everything until release() is speech, whatever the noise floor says. The last
+   *  280 ms already heard (hands-free listening) are kept: the first syllable often comes with the key. */
+  hold() { this.held = true; this.heldClips = 0; if (!this.active) this.begin(this.parts); }
+  /** Released: the clip so far is the end of the utterance. Resolves once its text is in (final). */
+  release(): Promise<void> {
+    const held = this.held;
+    this.held = false;
+    if (this.active && this.parts.length) {
+      // Held on in silence after the last sentence was sent: nothing to transcribe (Whisper would
+      // take a round trip over it, and may "hear" words in the quiet).
+      if (held && this.heldClips > 0 && !this.heard && this.peak < this.floor.threshold * 0.6) { this.resetClip(); this.preview(); return this.last; }
+      return this.submit();
+    }
+    return this.last; // a clip that ended on a pause may still be with Whisper
+  }
   /** Stop listening: whatever is half said is still transcribed. */
-  stop() { this.release(); }
+  stop() { return this.release(); }
+  /** The newest clip's transcription, done when its text has gone to final(). */
+  private last: Promise<void> = Promise.resolve();
   /** Drop everything (cancelled). */
-  reset() { this.queue.clear(); this.resetClip(); }
+  reset() { this.queue.clear(); this.resetClip(); this.preview(); }
 
   push(block: Int16Array) {
     if (block.length !== BLOCK) return;
-    const loud = this.floor.loud(block) || this.held;
+    const raw = this.floor.loud(block);
+    const loud = raw || this.held;
     this.parts.push(block);
     if (!this.active) {
       if (this.parts.length > 14) this.parts.shift();
@@ -164,19 +239,32 @@ export class Speech {
       if (this.loud >= 4) this.begin(this.parts);
       return;
     }
-    if (loud && this.pending) this.discardEarly();
-    if (!loud) this.discardPartial();
-    if (loud && !this.partialRequest && ++this.partialBlocks >= 15) { this.partialBlocks = 0; this.startPartial(); }
-    this.quiet = loud ? 0 : this.quiet + 1;
-    // A short pause: start Whisper on the clip now, in case the pause ends it.
-    if (this.quiet === this.pauseBlocks - 7 && !this.queue.full && this.parts.length <= 150 && this.attempts < 2) {
-      this.attempts++;
-      const controller = new AbortController();
-      const pending: NonNullable<Speech['pending']> = { controller, result: Promise.resolve() };
-      pending.result = this.recognize(wave(this.parts), controller.signal).catch((e) => { if ((e as Error)?.name !== 'AbortError') pending.timeout = e; });
-      this.pending = pending;
+    if (raw) this.heard = true;
+    this.peak = Math.max(this.peak, this.floor.level);
+    // Held, pauses are still found from the real level; nothing is dropped for being quiet.
+    const speaking = this.held ? raw : loud;
+    const pause = this.held ? this.heldPauseBlocks : this.pauseBlocks;
+    const canEnd = !this.held || this.heard;
+    // (A partial is not dropped on a quiet block: the gap between two words is one, and the node
+    // sends Whisper finished clips before partials anyway.)
+    if (speaking && this.pending) this.discardEarly();
+    // Every 300 ms of speech, a live partial; counted while one is with Whisper too, so the next one
+    // starts as soon as that comes back rather than 300 ms after.
+    if (speaking) this.partialBlocks++;
+    if (this.partialBlocks >= 15 && !this.partialRequest) this.startPartial();
+    this.quiet = speaking ? 0 : this.quiet + 1;
+    const early = canEnd && !this.queue.full && this.parts.length <= 150 && this.attempts < 2;
+    // A short pause: start Whisper on the clip now, in case the pause ends it (its text is shown).
+    if (this.quiet === pause - 7 && early) this.startEarly();
+    // A pause the early start won't cover (a long clip): the words just said, shown now.
+    else if (this.quiet === 4 && this.partialBlocks > 0 && !this.partialRequest && !early) this.startPartial();
+    if (canEnd && this.quiet >= pause) { this.submit(); return; }
+    // Too long for live partials, or for one clip: end it at a gap between words (or, at the very
+    // longest, wherever it is) and go straight on with the same utterance, so nothing is lost.
+    if ((canEnd && this.parts.length >= this.partialMaxBlocks && this.quiet >= 3) || this.parts.length >= this.maxBlocks) {
+      this.submit();
+      if (!this.active) this.begin([]);
     }
-    if (this.quiet >= this.pauseBlocks || this.parts.length >= 1500) this.submit();
   }
 
   private begin(prefix: Int16Array[]) {
@@ -188,30 +276,67 @@ export class Speech {
     this.hooks.start?.();
   }
 
-  private submit() {
+  private startEarly() {
+    this.attempts++;
+    const controller = new AbortController();
+    const blocks = this.parts.length;
+    const pending: NonNullable<Speech['pending']> = { controller, result: Promise.resolve() };
+    pending.result = this.recognize(wave(this.parts), controller.signal, 'early').then(
+      (text) => { if (this.pending === pending) this.setLive(text, blocks); return text; },
+      (e) => { if ((e as Error)?.name !== 'AbortError') pending.timeout = e; });
+    this.pending = pending;
+  }
+
+  private submit(): Promise<void> {
     const pending = this.pending;
     this.pending = undefined;
     const audio = wave(this.parts);
+    const guess = this.live;
     this.resetClip();
-    if (this.held) this.begin([]);
-    this.queue.collect(async (signal) => {
+    if (this.held) { this.heldClips++; this.begin([]); }
+    const done = this.queue.collect(async (signal) => {
       if (pending) {
         const text = await pending.result;
         signal.throwIfAborted();
         if (pending.timeout) throw pending.timeout;
         if (typeof text === 'string') return text;
       }
-      return this.recognize(audio, signal);
-    }, pending?.controller).then((text) => { if (text !== null) this.hooks.final(text); }, (e) => this.hooks.error?.(e as Error));
+      return this.recognize(audio, signal, 'final');
+    }, pending?.controller, guess);
+    this.preview();
+    // After the text is in, the preview goes on with whatever is being said now (not blanked: in a
+    // hold the next sentence is already being previewed).
+    return (this.last = done.then(
+      (text) => { if (text !== null) this.hooks.final(text); this.preview(); },
+      (e) => { this.hooks.error?.(e as Error); this.preview(); }));
+  }
+
+  /** The preview: the finished clips' text, then the guesses after it. Sent only when it changed. */
+  private preview() {
+    const { sure, guess } = this.queue.heard();
+    const g = [guess, this.live].filter(Boolean).join(' ');
+    if (`${sure}\0${g}` === this.shown) return;
+    this.shown = `${sure}\0${g}`;
+    this.hooks.partial?.(sure, g);
+  }
+
+  private setLive(text: string, blocks: number) {
+    const t = text.trim();
+    if (!t || blocks < this.liveBlocks) return;
+    this.live = t;
+    this.liveBlocks = blocks;
+    this.preview();
   }
 
   private startPartial() {
-    if (!this.hooks.partial || this.queue.full || this.parts.length < 12 || this.parts.length > 150) return;
+    if (!this.hooks.partial || this.queue.full || this.parts.length < 12 || this.parts.length > this.partialMaxBlocks) return;
+    this.partialBlocks = 0;
     const controller = new AbortController();
     const request = { controller };
+    const blocks = this.parts.length;
     this.partialRequest = request;
-    this.recognize(wave(this.parts), controller.signal)
-      .then((text) => { if (this.partialRequest === request && text.trim()) this.hooks.partial!(text.trim()); })
+    this.recognize(wave(this.parts), controller.signal, 'partial')
+      .then((text) => { if (this.partialRequest === request) this.setLive(text, blocks); })
       .catch(() => {})
       .finally(() => { if (this.partialRequest === request) this.partialRequest = undefined; });
   }
@@ -227,14 +352,19 @@ export class Speech {
     this.loud = 0;
     this.quiet = 0;
     this.active = false;
+    this.heard = false;
+    this.peak = 0;
+    this.live = '';
+    this.liveBlocks = 0;
   }
 }
 
 // ───────── the microphone ─────────
 
 export interface DictationHooks {
-  /** Text so far of what is being said (replaced as it grows; '' clears it). */
-  partial: (text: string) => void;
+  /** What is being said so far: `sure`, finished clips' text; `guess`, the live preview after it
+   *  (replaced as it grows; both '' clears it). */
+  partial: (sure: string, guess: string) => void;
   /** A finished utterance. */
   final: (text: string) => void;
   /** 0..1, about 30 times a second while listening. */
@@ -246,6 +376,11 @@ export interface DictationHooks {
 export class Dictation {
   private ctx?: AudioContext;
   private stream?: MediaStream;
+  private source?: MediaStreamAudioSourceNode;
+  private sinks: AudioNode[] = [];
+  /** The physical device behind the system default when the stream was opened (its groupId). */
+  private device = '';
+  private switching?: Promise<void>;
   private raf = 0;
   private closed = false;
   readonly speech: Speech;
@@ -254,30 +389,82 @@ export class Dictation {
     this.hooks = hooks;
     this.speech = new Speech(recognize, {
       start: () => {},
-      partial: (t) => hooks.partial(t),
-      final: (t) => { hooks.partial(''); if (t) hooks.final(t); },
-      error: (e) => { hooks.partial(''); hooks.error(e.message); },
+      // Speech sends the preview again after a final or an error (what is still being said), so the
+      // preview is never blanked under words that are still coming.
+      partial: (sure, guess) => hooks.partial(sure, guess),
+      final: (t) => { if (t) hooks.final(t); },
+      error: (e) => hooks.error(e.message),
     });
   }
 
+  /**
+   * The system's default input, always: no deviceId is asked for, so the browser opens whatever the
+   * OS has as its default microphone right now (each dictation opens it afresh).
+   */
+  private async open() {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    // Labels and groupIds are only filled once access is granted, so this is read after opening.
+    const device = await defaultInput();
+    return { stream, device };
+  }
+
+  /** Feed a newly opened stream into the graph (the same Speech: nothing said so far is lost). */
+  private attach(stream: MediaStream, device: string) {
+    const ctx = this.ctx!;
+    const old = this.stream;
+    this.source?.disconnect();
+    this.stream = stream;
+    this.device = device;
+    this.source = ctx.createMediaStreamSource(stream);
+    for (const n of this.sinks) this.source.connect(n);
+    old?.getTracks().forEach((t) => t.stop());
+    // The device went away (unplugged): move to whatever the default is now, or say so.
+    stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+      if (this.closed || this.stream !== stream) return;
+      void this.follow(true).then((moved) => { if (!moved && !this.closed) { this.hooks.error('the microphone went away'); this.stop(); } });
+    });
+  }
+
+  /** The OS default input changed (or ours is gone): reopen on the new default. Whether it moved. */
+  private follow(force = false): Promise<boolean> {
+    const run = async () => {
+      if (this.closed) return false;
+      const now = await defaultInput();
+      if (!force && (!now || now === this.device)) return false;
+      try {
+        const { stream, device } = await this.open();
+        if (this.closed) { stream.getTracks().forEach((t) => t.stop()); return false; }
+        this.attach(stream, device);
+        return true;
+      } catch { return false; }
+    };
+    // One switch at a time: a burst of devicechange events reopens once.
+    const next = (this.switching ?? Promise.resolve()).then(run);
+    this.switching = next.then(() => {});
+    return next;
+  }
+  private onDevices = () => { void this.follow(); };
+
   async start() {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser gives no microphone access here (it needs https or localhost)');
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    const { stream, device } = await this.open();
     if (this.closed) { stream.getTracks().forEach((t) => t.stop()); return; }
     this.stream = stream;
     const ctx = (this.ctx = new AudioContext({ sampleRate: RATE }));
     workletUrl ??= URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
     await ctx.audioWorklet.addModule(workletUrl);
     if (this.closed) return;
-    const source = ctx.createMediaStreamSource(stream);
     const pcm = new AudioWorkletNode(ctx, 'pcm');
     pcm.port.onmessage = (e: MessageEvent<ArrayBuffer>) => { if (!this.closed) this.speech.push(new Int16Array(e.data)); };
     // The worklet's output is silence; connecting it keeps the graph pulling audio through it.
-    source.connect(pcm).connect(ctx.destination);
+    pcm.connect(ctx.destination);
     const meter = ctx.createAnalyser();
     meter.fftSize = 512;
     meter.smoothingTimeConstant = 0.6;
-    source.connect(meter);
+    this.sinks = [pcm, meter];
+    this.stream = undefined;
+    this.attach(stream, device);
+    navigator.mediaDevices.addEventListener?.('devicechange', this.onDevices);
     const data = new Float32Array(meter.fftSize);
     const tick = () => {
       if (this.closed) return;
@@ -290,22 +477,35 @@ export class Dictation {
       this.raf = requestAnimationFrame(tick);
     };
     tick();
-    stream.getAudioTracks()[0]?.addEventListener('ended', () => { this.hooks.error('the microphone went away'); this.stop(); });
   }
 
-  /** Stop listening; what was being said is still transcribed. */
-  stop() { this.speech.stop(); this.close(); }
+  /** Stop listening; what was being said is still transcribed (resolves when its text is in). */
+  stop() { const done = this.speech.stop(); this.close(); return done; }
   /** Stop and drop it. */
-  cancel() { this.speech.reset(); this.hooks.partial(''); this.close(); }
+  cancel() { this.speech.reset(); this.hooks.partial('', ''); this.close(); }
 
   private close() {
     if (this.closed) return;
     this.closed = true;
     cancelAnimationFrame(this.raf);
     this.hooks.level(0);
+    navigator.mediaDevices?.removeEventListener?.('devicechange', this.onDevices);
     this.stream?.getTracks().forEach((t) => t.stop());
     void this.ctx?.close().catch(() => {});
   }
+}
+
+/**
+ * Which physical device the system default input is now (its groupId; '' when unknown). Chromium
+ * lists the default as deviceId "default" sharing the real device's groupId; other browsers list the
+ * default first.
+ */
+async function defaultInput() {
+  try {
+    const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+    const d = inputs.find((i) => i.deviceId === 'default') ?? inputs[0];
+    return d ? d.groupId || d.label : '';
+  } catch { return ''; }
 }
 
 // ───────── settings ─────────
@@ -315,9 +515,11 @@ export interface VoiceSettings {
   speakReplies: boolean;
   /** A speechSynthesis voice (its voiceURI); the system default when empty. */
   replyVoice: string;
+  /** Answer a message that was spoken (push to talk) out loud, whatever speakReplies says. */
+  speakSpoken: boolean;
 }
 const KEY = 'ankr.voice';
-let settings: VoiceSettings = { speakReplies: false, replyVoice: '' };
+let settings: VoiceSettings = { speakReplies: false, replyVoice: '', speakSpoken: true };
 try { settings = { ...settings, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') }; } catch { /* no storage, or corrupt */ }
 const settingListeners = new Set<() => void>();
 export const voiceSettings = () => settings;
@@ -342,6 +544,12 @@ function voiceList() {
   if (all.length !== voicesCache.length) voicesCache = [...all].sort((a, b) => Number(b.localService) - Number(a.localService));
   return voicesCache;
 }
+
+/** Chats whose latest message was spoken: their reply is spoken back (speakSpoken). */
+const spokenTurns = new Set<string>();
+export const markSpoken = (paneId: string) => { spokenTurns.add(paneId); };
+/** Whether this chat's message was spoken (and forget it: one reply per spoken message). */
+export const takeSpoken = (paneId: string) => spokenTurns.delete(paneId);
 
 // ───────── speaking (speaker.js) ─────────
 

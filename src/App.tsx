@@ -1,13 +1,14 @@
 import { useEffect, useReducer, useRef, useState } from 'react';
-import { reducer, DispatchCtx, bindState, type State, type Action } from './lib/store';
+import { reducer, DispatchCtx, bindState, holdKeyboard, type State, type Action } from './lib/store';
 import { computeRects, displayLayout } from './lib/layout';
 import { newChat, openResources } from './components/PaneArea';
-import { closePane, deleteChat, openScheduled, scheduledBegan } from './lib/agent';
+import { closePane, deleteChat, scheduledBegan } from './lib/agent';
 import { seed } from './lib/seed';
-import { Sidebar } from './components/Sidebar';
+import { Sidebar, chatOrder } from './components/Sidebar';
 import { TopBar, StatusBar } from './components/Chrome';
 import { PaneArea } from './components/PaneArea';
-import { initNodes, onScheduled, onTaskList, onNodeReady, fetchTaskLists, onSpeak } from './lib/nodes';
+import { initNodes, onScheduled, onTaskList, onNodeReady, fetchTaskLists, onSpeak, useNotices, markRead } from './lib/nodes';
+import { Toasts, flatten, openNotice, unreadCount } from './components/Inbox';
 import { speaker } from './lib/voice';
 import { wsFolder } from './lib/store';
 import { CommandPalette } from './components/CommandPalette';
@@ -84,25 +85,67 @@ export default function App() {
     return () => { offList(); offReady(); };
   }, []);
 
-  // Scheduled runs: show a starting run in its job's chat if that is open; when one finishes with
-  // something to say, a desktop notification (clicking it opens the job's chat).
+  // Scheduled runs: show a starting run in its job's chat if that is open. Their results reach the
+  // user as inbox notices (Toasts: a toast, or a system notification while this window is behind).
   useEffect(() => {
     if ('Notification' in window && Notification.permission === 'default') void Notification.requestPermission().catch(() => {});
     return onScheduled((node, kind, job, run) => {
       if (kind === 'began') { scheduledBegan(dispatch, node, job, run); return; }
       const s = stateRef.current;
       const ws = s.workspaces.find((w) => w.id === s.activeWs);
-      const watching = ws?.focus === job.threadId && document.visibilityState === 'visible';
-      if (watching) dispatch({ type: 'schedSeen', job: job.id, at: run.at });
-      if (run.status === 'quiet' || watching || !('Notification' in window) || Notification.permission !== 'granted') return;
-      const head = run.status === 'error' ? `⏰ ${job.title} failed` : run.status === 'attention' ? `⏰ ${job.title}: needs you` : `⏰ ${job.title}`;
-      const n = new Notification(head, { body: run.summary || (run.status === 'error' ? 'The run failed.' : 'Finished.'), tag: `ankr-${job.id}` });
-      n.onclick = () => { window.focus(); void openScheduled(dispatch, node, job); n.close(); };
+      if (ws?.focus === job.threadId && document.visibilityState === 'visible') dispatch({ type: 'schedSeen', job: job.id, at: run.at });
     });
   }, []);
-  // A question waiting on the user shows in the tab title, so it's visible from other tabs.
+
+  // Ankr spoke first: its messages go into their chats (a new one shows in the sidebar, unplaced), once
+  // each. Unread ones, and recent ones, so a window that was closed catches up.
+  const inbox = useNotices();
+  useEffect(() => {
+    if (!loaded) return;
+    const seen = new Set(stateRef.current.outreachSeen ?? []);
+    for (const { node, n } of flatten(inbox).reverse())
+      if (n.kind === 'message' && !seen.has(n.id) && (!n.read || Date.now() - n.at < 3 * 86_400_000)) dispatch({ type: 'outreach', node, notice: n });
+  }, [inbox, loaded]);
+  // Looking at a chat reads what the inbox holds about it.
+  const ws = state.workspaces.find((w) => w.id === state.activeWs);
+  const viewing = state.mode === 'agentic' ? ws?.agent : ws?.focus;
+  useEffect(() => {
+    if (!viewing) return;
+    const read = () => {
+      if (document.visibilityState !== 'visible') return;
+      for (const [node, ns] of Object.entries(inbox)) if (ns.some((n) => !n.read && n.threadId === viewing)) markRead(node, { threadId: viewing });
+    };
+    read();
+    document.addEventListener('visibilitychange', read);
+    return () => document.removeEventListener('visibilitychange', read);
+  }, [viewing, inbox]);
+  // A push's link (#open=<chat>) opens that chat once its notices or panes are here.
+  const [hashTick, setHash] = useState(0);
+  useEffect(() => {
+    if (!loaded) return;
+    const want = decodeURIComponent(location.hash.match(/^#open=(.+)$/)?.[1] ?? '');
+    if (!want) return;
+    const s = stateRef.current;
+    const hit = flatten(inbox).find((x) => x.n.threadId === want);
+    if (!hit && !s.panes[want] && !s.archive.some((x) => x.pane.id === want)) return; // not yet: wait for the inbox
+    history.replaceState(null, '', location.pathname + location.search);
+    if (hit) openNotice(dispatch, hit.node, hit.n);
+    else if (s.panes[want]) dispatch({ type: 'show', id: want });
+    else dispatch({ type: 'reopen', id: want });
+  }, [inbox, loaded, hashTick]);
+  useEffect(() => {
+    const again = () => setHash((h) => h + 1);
+    window.addEventListener('hashchange', again);
+    return () => window.removeEventListener('hashchange', again);
+  }, []);
+
+  // A question waiting on the user, or unread notices, show in the tab title (and on the app's launcher icon).
   const asking = Object.values(state.panes).filter((p) => p.status === 'asking').length;
-  useEffect(() => { document.title = asking ? `(${asking}) Ankr · needs your answer` : 'Ankr'; }, [asking]);
+  const unread = unreadCount(inbox);
+  useEffect(() => {
+    document.title = asking ? `(${asking}) Ankr · needs your answer` : unread ? `(${unread}) Ankr` : 'Ankr';
+    shell()?.setBadge?.(unread);
+  }, [asking, unread]);
   useEffect(() => {
     const away = () => flushState();
     window.addEventListener('pagehide', away);
@@ -134,6 +177,8 @@ export default function App() {
         e.preventDefault();
       } else if (DESKTOP && (e.ctrlKey || e.metaKey) && !e.altKey && desktopShortcut(stateRef.current, dispatch, e)) {
         e.preventDefault();
+      } else if (swapChat(stateRef.current, dispatch, e)) {
+        e.preventDefault();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -145,6 +190,7 @@ export default function App() {
     <DispatchCtx.Provider value={dispatch}>
       <AgenticWorkspace state={state} />
       {state.palette && <CommandPalette state={state} />}
+      <Toasts />
     </DispatchCtx.Provider>
   );
   return (
@@ -157,9 +203,34 @@ export default function App() {
         </main>
         <StatusBar state={state} />
         {state.palette && <CommandPalette state={state} />}
+        <Toasts />
       </div>
     </DispatchCtx.Provider>
   );
+}
+
+/** Where the arrow keys already mean something: typing, a composer, the sidebar's resize grip and other
+ *  widgets that take arrows, media controls. Plain Left/Right swaps chats only outside these. */
+const ARROW_OWNERS = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .composer, video, audio, '
+  + '[role="separator"], [role="slider"], [role="listbox"], [role="menu"], [role="menubar"], [role="tablist"], [role="radiogroup"], [role="tree"], [role="grid"]';
+
+/** Plain Left/Right: the previous/next chat in the sidebar's list, wrapping around (Desktop Mode).
+ *  The keyboard stays put, so holding or repeating the key keeps swapping. Returns true when it handled the key. */
+function swapChat(s: State, d: React.Dispatch<Action>, e: KeyboardEvent): boolean {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return false;
+  if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return false;
+  if (s.mode === 'agentic') return false;
+  const t = e.target instanceof Element ? e.target : null;
+  if (t?.closest(ARROW_OWNERS)) return false;
+  const ids = chatOrder(s);
+  if (!ids.length) return false;
+  const focus = s.workspaces.find((w) => w.id === s.activeWs)?.focus;
+  const i = focus ? ids.indexOf(focus) : -1;
+  const next = i < 0
+    ? ids[e.key === 'ArrowRight' ? 0 : ids.length - 1]
+    : ids[(i + (e.key === 'ArrowRight' ? 1 : -1) + ids.length) % ids.length];
+  if (next !== focus) { holdKeyboard(); d({ type: 'focus', id: next }); }
+  return true;
 }
 
 /** In the desktop app the browser's own Ctrl shortcuts are free, so tab-style ones work too. */

@@ -1,6 +1,5 @@
 {
   "name": "ankr",
-  "private": true,
   "version": "0.1.0",
   "description": "Local-first, multi-pane workspace for AI agents, with an Agentic Mode that can take over the desktop.",
   "license": "MIT",
@@ -33,5 +32,9 @@
   },
   "engines": {
     "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JayTheProdigy16/AnkrMK2.git"
   }
 }

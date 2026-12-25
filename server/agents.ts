@@ -59,7 +59,7 @@ import { echoKey, inferDeliverables, listTree, newOutputs, outputSignature, plan
 import { Schedules, describeWhen, localTime, parseAt, type Job, type JobRun, type When } from './schedule.ts';
 
 const SUBAGENT_TOOLS = [...BASE_TOOLS, ASK_TOOL];
-import type { EngineStatus, Priority, RunEvent, RunRequest, Task, TaskStatus, ToolCallMsg, Turn } from './types.ts';
+import type { EngineStatus, Notice, Priority, RunEvent, RunRequest, Task, TaskStatus, ToolCallMsg, Turn } from './types.ts';
 
 /** Orchestrator safety cap per run. Compaction keeps the context bounded, so this can be generous. */
 const MAX_TURNS = 200;
@@ -292,6 +292,7 @@ const SCHEDULE_TOOL = {
         every_minutes: { type: 'integer', description: 'Interval from now' },
         at: { type: 'string', description: 'Once, local YYYY-MM-DD HH:MM' },
         notify: { type: 'string', enum: ['always', 'problems'], description: 'Default always' },
+        deliver: { type: 'string', enum: ['chat', 'job'], description: 'chat: post each report into this chat as your message (default for at: reminders, follow-ups); job: its own chat under Scheduled (default otherwise)' },
         paused: { type: 'boolean', description: 'Update with false to resume' },
         item: { type: 'string', description: 'Watch a one-line check or unwatch by number or text' },
       },
@@ -299,6 +300,27 @@ const SCHEDULE_TOOL = {
     },
   },
 };
+
+/** Automated runs only: speak first. The message opens a new chat (or continues the one the job came from) and notifies the user. */
+const REACH_OUT_TOOL = {
+  type: 'function',
+  function: {
+    name: 'reach_out',
+    description: 'Start a conversation with the user on your own initiative. Your message opens a new chat in their sidebar and notifies them; their reply continues it with you. Write it to them directly: what, why now, and a concrete offer or question.',
+    parameters: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: 'What you say to the user, as the opening of the conversation' },
+        title: { type: 'string', description: 'Short chat title' },
+        chat: { type: 'string', enum: ['new', 'origin'], description: 'origin: post into the chat this job was set up from instead of a new one. Default new' },
+        urgent: { type: 'boolean', description: 'Needs them soon: pushed even in quiet hours' },
+      },
+      required: ['message'],
+    },
+  },
+};
+/** Most reach_out calls in one run; the check-in gets one. */
+const REACH_OUT_MAX = 3;
 
 const RUN_SKILL_TOOL = {
   type: 'function',
@@ -411,6 +433,10 @@ const DREAM_MAX_TURNS = 24;
 const DREAM_BATCH_CHARS = 40_000;
 /** How often to check whether Dream is due. */
 const DREAM_CHECK_MS = 2 * 60_000;
+/** A check-in waits while the user is in a conversation: a message of theirs this recent. */
+const CHECKIN_BUSY_MS = 10 * 60_000;
+/** With nothing new from the user, a check-in looks again only after this long. */
+const CHECKIN_QUIET_MS = 20 * 3_600_000;
 /** Dream runs once the node has been idle this long after new work (and not more often than DREAM_MIN_GAP_MS). */
 const DREAM_IDLE_MS = 10 * 60_000;
 const DREAM_MIN_GAP_MS = 20 * 60_000;
@@ -464,7 +490,7 @@ description: How Ankr itself works and how to change it safely: its config, file
 You are an agent inside Ankr. Ankr's node (ankrd, a Node.js process on this machine) runs you: it holds the chats, schedules model requests to the engines, runs tools, and keeps memory.
 
 ## Where things are
-- Config: ${p.config} (JSON). Keys: name, host/port (UI connection), token, allowOrigins, engines [{id, url, kind, label, apiKey|apiKeyEnv, maxConcurrency, roles, toolMode, vision, firstChunkTimeoutS, idleTimeoutS, stream}], scanPorts, policy {maxActive, maxSubagents, interactiveReserve, yieldToForeign, gpuBusyPct, ramFloorPct, cpuBusyPct, diskWarnPct}, workspaceRoot, searxng, search {engines: [duckduckgo, bing, brave, mojeek (default) | marginalia, mwmbl, wikipedia], searxng: "merge" | "fallback" | "off", timeoutS, cacheMin}, commandNetwork, sandbox ("off" | "workspace"), delegation ("adaptive" (default) | "strict" | "prefer"), memory {dream, dreamIntervalH, archive}, routing {pilot, capable, light: [engine id, label or port…], subagents: "choose" | "light" | "capable", fallback, spread}, thinking {orchestrator, subagent, reviewer: "on" | "off"}, performance {maxWorkers, maxTurns, maxOutputTokens, loopGuard, adaptiveReasoning, deferredTools, teams, profiles, desktopEffort, …}, notify {ntfy, webhook, desktop}, hooks {runEnd, toolDone}, triggers {token}, desktop {driver, wayland, hideApps, remote}, workers {claude, codex}, heartbeatMin, ssh {hosts: {alias: {host, user, port, identityFile, note}}}.
+- Config: ${p.config} (JSON). Keys: name, host/port (UI connection), token, allowOrigins, engines [{id, url, kind, label, apiKey|apiKeyEnv, maxConcurrency, roles, toolMode, vision, firstChunkTimeoutS, idleTimeoutS, stream}], scanPorts, policy {maxActive, maxSubagents, interactiveReserve, yieldToForeign, gpuBusyPct, ramFloorPct, cpuBusyPct, diskWarnPct}, workspaceRoot, searxng, search {engines: [duckduckgo, bing, brave, mojeek (default) | marginalia, mwmbl, wikipedia], searxng: "merge" | "fallback" | "off", timeoutS, cacheMin}, commandNetwork, sandbox ("off" | "workspace"), delegation ("adaptive" (default) | "strict" | "prefer"), memory {dream, dreamIntervalH, archive}, routing {pilot, capable, light: [engine id, label or port…], subagents: "choose" | "light" | "capable", fallback, spread}, thinking {orchestrator, subagent, reviewer: "on" | "off"}, performance {maxWorkers, maxTurns, maxOutputTokens, loopGuard, adaptiveReasoning, deferredTools, teams, profiles, desktopEffort, …}, notify {ntfy, webhook, desktop, quietHours, link}, proactive {checkInMin, maxPerDay}, hooks {runEnd, toolDone}, triggers {token}, desktop {driver, wayland, hideApps, remote}, workers {claude, codex}, heartbeatMin, ssh {hosts: {alias: {host, user, port, identityFile, note}}}.
 - Workspaces: ${p.root}/<workspace>/ (file tools work here); long tool outputs are saved in ${p.root}/../tool-results/, outside the workspaces.
 - Chats: ${threads}/<chat>.json; subagent logs in ${threads}/<chat>.runs/. Use chats_search and chat_read, not commands.
 - Memory and skills: ${p.memory} (a git repo: SOUL.md, USER.md, MEMORY.md, wiki/, skills/). Change it only with memory_edit; commands touching it are refused.
@@ -473,7 +499,7 @@ You are an agent inside Ankr. Ankr's node (ankrd, a Node.js process on this mach
 ## Changing settings
 - Use ankr_info to see the current state (engines, settings, paths, what is running). Don't guess.
 - Edit ${p.config} with a command: read it, change only what was asked, keep it valid JSON (check with: node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" <file>), and back it up first.
-- engines, policy, routing, thinking, hooks, notify and ssh.hosts apply by themselves within seconds. Everything else (sandbox, delegation, performance, commandNetwork, memory, workspaceRoot, searxng, search, workers, desktop, host/port) needs a restart: call restart_ankr.
+- engines, policy, routing, thinking, hooks, notify, proactive.maxPerDay and ssh.hosts apply by themselves within seconds. Everything else (proactive.checkInMin, sandbox, delegation, performance, commandNetwork, memory, workspaceRoot, searxng, search, workers, desktop, host/port) needs a restart: call restart_ankr.
 - Never stop, kill or restart ankrd with a command: that ends the run doing it, and nothing starts it again. restart_ankr is the only safe way: it waits until no agent is working, then restarts the node in place.
 
 ## Changing Ankr's code
@@ -561,6 +587,20 @@ interface ModelOut {
   reasoning?: string;
 }
 
+/** Ankr spoke first: a message it posted to the user (reach_out, a check-in, a reminder). */
+export interface Outreach {
+  threadId: string;
+  /** The chat's title, and whether this message started it. */
+  chat: string;
+  fresh: boolean;
+  message: string;
+  workspace: string;
+  /** "Check-in", the job's title. */
+  source: string;
+  jobId?: string;
+  urgent?: boolean;
+}
+
 export interface AgentOptions {
   workspaceRoot?: string;
   searxng?: string | string[];
@@ -591,6 +631,21 @@ export interface AgentOptions {
   schedules?: boolean;
   /** Problems the node itself sees (a disk nearly full…), for the heartbeat. */
   alerts?: () => string[];
+  /** Ankr speaking first (reach_out, check-ins, reminders); index.ts records and notifies. Read live where a function. */
+  proactive?: {
+    /** Minutes between check-ins; 0 or unset: none. */
+    checkInMin?: number;
+    /** Most check-in messages a day (default 3). */
+    maxPerDay?: () => number | undefined;
+    /** Quiet hours now: check-ins wait. */
+    quiet?: () => boolean;
+    /** Ankr reached out: put it in the inbox and notify the user. */
+    reached?: (o: Outreach) => void;
+    /** What Ankr brought up lately (the inbox's message notices), so a check-in does not repeat itself. */
+    log?: () => Notice[];
+  };
+  /** An agent asked the user something (ask_user) / no question of that chat is waiting any more. */
+  questions?: { asked?: (q: { threadId: string; chat: string; question: string; urgent?: boolean }) => void; settled?: (threadId: string) => void };
   /** A chat's task list changed: index.ts sends it to every connected window. */
   onTasks?: (threadId: string, tasks: Task[]) => void;
   /** User hooks (node.json "hooks"): shell commands run when a run ends or a tool call finishes. Read live. */
@@ -684,6 +739,9 @@ interface Run {
   cli?: WorkerId;
   /** A scheduled job's automated run: nobody is there to answer questions. */
   scheduled?: boolean;
+  /** The job of a scheduled run, and how many times it reached out to the user. */
+  job?: Job;
+  reached?: number;
   /** Which engines this run's model calls go to (routing). */
   pool?: Pool;
   /** Already told the user its pool was down and another engine stood in. */
@@ -930,6 +988,12 @@ export class Agents {
   private dreaming: Promise<string> | null = null;
   /** When an agent run last started or ended (Dream waits for a quiet spell). */
   private lastActivity = Date.now();
+  /** When the user last sent a message in a chat (not an automated run): check-ins don't interrupt. */
+  private lastUserRun = 0;
+  private proactive: NonNullable<AgentOptions['proactive']>;
+  private questionHooks: NonNullable<AgentOptions['questions']>;
+  /** Scheduled runs that reached out to the user (their report is not notified a second time). */
+  private reachedRuns = new Set<string>();
   private backfilling = false;
 
   constructor(scheduler: Scheduler, opts: AgentOptions = {}) {
@@ -960,11 +1024,14 @@ export class Agents {
     this.engineList = opts.engines ?? (() => []);
     this.onFallback = opts.onFallback ?? (() => {});
     this.voice = opts.voice ?? {};
+    this.proactive = opts.proactive ?? {};
+    this.questionHooks = opts.questions ?? {};
     // Scheduled jobs and the heartbeat live beside memory and threads (in ANKR_HOME).
     const hooks = opts.scheduleHooks ?? {};
     this.schedules = new Schedules(join(this.root, '..', 'schedules.json'), join(this.root, '..', 'HEARTBEAT.md'), opts.heartbeatMin ?? 30, {
       start: (job, message, runId) => this.startScheduled(job, message, runId),
       alerts: () => opts.alerts?.() ?? [],
+      checkin: (job, auto) => this.checkinPlan(job, auto),
       probe: async (host, command) => {
         const out = host
           ? await sshCommand({ host, command, timeout: 60 }, AbortSignal.timeout(90_000))
@@ -974,7 +1041,7 @@ export class Agents {
       changed: (jobs) => hooks.changed?.(jobs),
       began: (job, run) => hooks.began?.(job, run),
       ended: (job, run) => hooks.ended?.(job, run),
-    });
+    }, { checkInMin: this.proactive.checkInMin });
     if (opts.schedules !== false) this.schedules.start();
     // Background memory upkeep: a one-time import of older chats, then Dream when work goes quiet.
     if (opts.memory?.dream !== false || opts.memory?.archive !== false) {
@@ -1071,15 +1138,137 @@ export class Agents {
         // Finished once its chat is free too (that comes just after 'done'), so a queued trigger can start.
         void (async () => {
           for (let i = 0; i < 200 && this.busyThreads.has(job.threadId); i++) await new Promise((r) => setTimeout(r, 50));
-          if (ev.type === 'done') resolve(ev.text); else reject(new Error(ev.message));
+          if (ev.type !== 'done') return reject(new Error(ev.message));
+          await this.deliverScheduled(job, runId, ev.text).catch((e) => console.error(`[ankrd] delivering "${job.title}": ${(e as Error).message}`));
+          resolve(ev.text);
         })();
       });
       try {
         this.start({ runId, threadId: job.threadId, workspace: job.workspace, message, title: job.title, priority: 'background' });
         const r = this.runs.get(runId);
-        if (r) r.scheduled = true;
+        if (r) { r.scheduled = true; r.job = job; }
       } catch (e) { off(); reject(e); }
     });
+  }
+
+  // ───────── speaking first ─────────
+
+  /**
+   * A scheduled run's report, where it goes beyond the job's own chat: a reminder or follow-up job
+   * (deliver "chat") posts it into the chat it was set up from; a check-in that wrote its message as
+   * the reply instead of calling reach_out still reaches out with it. A run that reached out itself
+   * has said its piece.
+   */
+  private async deliverScheduled(job: Job, runId: string, text: string) {
+    const said = text.trim();
+    if (!said || /^\W*NOTHING TO REPORT/i.test(said) || this.reachedRuns.has(runId)) return;
+    if (job.builtin === 'checkin') {
+      // A model that ignored the format and said there is nothing in its own words.
+      if (said.length < 120 && /\b(nothing|no need|all (good|fine|quiet)|not worth)\b/i.test(said)) return;
+      if (this.checkinsToday() >= this.checkinCap()) return;
+      await this.reachOut({ message: said, source: job.title, workspace: job.workspace, jobId: job.id, runId });
+    } else if (job.deliver === 'chat' && job.createdIn) {
+      await this.reachOut({ message: said, threadId: job.createdIn, title: job.title, source: job.title, workspace: job.workspace, jobId: job.id, runId });
+    }
+  }
+
+  /** Did this scheduled run reach out to the user (so its report needs no notice of its own)? Asked once per run. */
+  reachedOut(runId: string): boolean {
+    return this.reachedRuns.delete(runId);
+  }
+
+  private checkinCap() { return Math.max(0, this.proactive.maxPerDay?.() ?? 3); }
+  private checkinsToday() {
+    const day = new Date(); day.setHours(0, 0, 0, 0);
+    return (this.proactive.log?.() ?? []).filter((n) => n.kind === 'message' && n.jobId === 'checkin' && n.at >= day.getTime()).length;
+  }
+
+  private outreachSeq = 0;
+
+  /**
+   * Ankr speaks first: `message` becomes Ankr's turn in a chat, so the user's reply continues the
+   * conversation with it in view. Into `threadId` when that chat has history and is free; otherwise a
+   * new chat. The inbox records it and the user is notified (proactive.reached).
+   */
+  async reachOut(o: { message: string; title?: string; threadId?: string; source: string; workspace: string; jobId?: string; urgent?: boolean; runId?: string }): Promise<Outreach> {
+    const message = o.message.trim().slice(0, 8000);
+    if (!message) throw new Error('message is required: what you say to the user');
+    const at = Date.now();
+    let threadId = o.threadId && !this.busyThreads.has(o.threadId) && !this.forgotten.has(o.threadId) ? o.threadId : undefined;
+    let history = threadId ? await this.loadThread(threadId) : undefined;
+    // A run may have started in that chat while its history loaded: it owns the chat now.
+    if (!threadId || !history || this.busyThreads.has(threadId)) {
+      threadId = `ankr-${at.toString(36)}${(this.outreachSeq++).toString(36)}`;
+      history = [{ role: 'system', content: '' }];
+    }
+    const fresh = history.length === 1;
+    history.push({ role: 'user', content: `[Automated note, not from the user: you reached out to the user on your own (${o.source}, ${localTime(at)}) with the message below. They have not replied yet; their next message answers it.]` });
+    history.push({ role: 'assistant', content: message });
+    this.forgotten.delete(threadId);
+    this.threads.set(threadId, history);
+    await this.saveThread(threadId, history, false);
+    const chat = (o.title?.trim() || message.split('\n').find((l) => l.trim())!.replace(/[#*_`>]/g, '').trim()).slice(0, 60);
+    const out: Outreach = { threadId, chat, fresh, message, workspace: o.workspace, source: o.source, jobId: o.jobId, urgent: o.urgent };
+    if (o.runId) this.reachedRuns.add(o.runId);
+    this.proactive.reached?.(out);
+    return out;
+  }
+
+  /** reach_out, from an automated run. */
+  private async reachOutTool(run: Run, a: Record<string, any>): Promise<string> {
+    const root = this.runs.get(run.id.split('.')[0]) ?? run;
+    if (!root.scheduled) throw new Error('reach_out is for automated runs; in a chat, answer the user directly');
+    const checkin = root.job?.builtin === 'checkin';
+    if ((root.reached ?? 0) >= (checkin ? 1 : REACH_OUT_MAX)) throw new Error(`this run has already reached out ${checkin ? 'once (a check-in brings up one thing)' : `${REACH_OUT_MAX} times`}; put anything else in your report`);
+    if (checkin && this.checkinsToday() >= this.checkinCap()) throw new Error('the check-ins have reached today\'s limit (proactive.maxPerDay); reply NOTHING TO REPORT');
+    const origin = a.chat === 'origin' ? root.job?.createdIn : undefined;
+    const o = await this.reachOut({ message: String(a.message ?? ''), title: a.title ? String(a.title) : undefined, threadId: origin, source: root.job?.title ?? root.title ?? 'Automated run', workspace: root.workspace, jobId: root.job?.id, urgent: a.urgent === true, runId: root.id });
+    root.reached = (root.reached ?? 0) + 1;
+    const where = o.fresh ? `It opened a new chat, "${o.chat}"` : 'It was posted in the chat this job was set up from';
+    return `Sent. ${where}, and the user is notified. Their reply is answered in that chat, which holds only your message: it has to stand on its own.${a.chat === 'origin' && o.fresh ? ' (That chat was not available, so this is a new one.)' : ''} Do not repeat the message in your final reply; one line on what you brought up is enough.`;
+  }
+
+  /**
+   * Whether the check-in looks now, and what with. On its clock it waits out quiet hours, the day's
+   * limit, a conversation the user is in, and days with nothing new; "run now" always looks.
+   */
+  private async checkinPlan(job: Job, auto: boolean): Promise<{ skip: string } | { prompt: string }> {
+    const now = Date.now();
+    if (auto) {
+      if (this.proactive.quiet?.()) return { skip: 'quiet hours' };
+      if (this.checkinsToday() >= this.checkinCap()) return { skip: 'the day\'s limit' };
+      if (now - this.lastUserRun < CHECKIN_BUSY_MS || [...this.busyThreads].some((t) => !t.startsWith('sched-'))) return { skip: 'the user is in a conversation' };
+    }
+    const log = (this.proactive.log?.() ?? []).filter((n) => n.kind === 'message').slice(-10).reverse();
+    const chats = (await this.threadFiles()).filter((t) => !t.id.startsWith('sched-'));
+    const awaiting = (t: { messages: Turn[] }) => {
+      const m = t.messages;
+      return m.at(-1)?.role === 'assistant' && /^\[Automated note, not from the user: you reached out/.test(m.at(-2)?.content ?? '');
+    };
+    const last = job.runs.filter((r) => r.status !== 'running').at(-1)?.at ?? 0;
+    // The user's own activity since the last look (Ankr's unanswered messages don't count).
+    if (auto && last && now - last < CHECKIN_QUIET_MS && !chats.some((t) => t.mtime > last && !awaiting(t))) return { skip: 'nothing new' };
+    const text = (s: string, n: number) => s.replace(/\[Automated note[^\]]*\]/g, '').replace(/\(Sent [^)]*\)/g, '').replace(/\s+/g, ' ').trim().slice(0, n);
+    const recent = chats.slice(0, 8).map((t) => {
+      const said = t.messages.filter((m) => (m.role === 'user' || (m.role === 'assistant' && !m.tool_calls?.length)) && m.content.trim());
+      const first = said.find((m) => m.role === 'user' && !m.content.startsWith('[Automated note'));
+      const end = said.at(-1);
+      return `- chat ${t.id} · ${localTime(t.mtime)} · "${text(first?.content ?? '', 70)}"${end ? ` · last: ${end.role === 'user' ? 'the user' : 'you'}: "${text(end.content, 120)}"` : ''}`;
+    });
+    const brought = log.map((n) => {
+      const t = chats.find((c) => c.id === n.threadId);
+      const i = t ? t.messages.findLastIndex((m) => m.role === 'assistant' && m.content === n.text) : -1;
+      const replied = !!t && i >= 0 && t.messages.slice(i + 1).some((m) => m.role === 'user');
+      return `- ${localTime(n.at)} "${n.chat ?? n.title}" (${n.source ?? 'automated'}): ${text(n.text ?? n.body, 140)} · ${n.read ? 'seen' : 'not seen yet'}, ${replied ? 'they replied' : 'no reply'}`;
+    });
+    return { prompt: [
+      'This is a check-in: nobody asked for this run. Decide whether there is one thing worth starting a conversation with the user about now, and if there is, start it with reach_out.',
+      'Look first, briefly (this is not a research task): the recent chats below (chat_read the ones that matter: unfinished work, a follow-up you promised, a question they left open), memory (wiki/index.md; memory_search for their projects, plans and dates), and schedule list for recent results.',
+      `Recent chats, newest first:\n${recent.join('\n') || '(none)'}`,
+      `What you brought up lately (do not bring it up again unless something changed; if they did not reply, let it be):\n${brought.join('\n') || '(nothing yet)'}`,
+      'Reach out only when the user would likely be glad you did: a follow-up on unfinished work, a reminder of something with a date or deadline, a finding they would want, a question that unblocks their work. Not small talk, generic offers of help, or a status with nothing new. The bar is high: most check-ins end quietly.',
+      'To reach out: one reach_out call with a short, specific message (what, why now, and a concrete offer or question) and a chat title; then finish with one line saying what you brought up.',
+    ].join('\n\n') };
   }
 
   /** Save a top-level run's events (a scheduled run) for showing it again later. */
@@ -1116,7 +1305,7 @@ export class Agents {
     };
     const show = (j: Job) => {
       const last = j.runs.at(-1);
-      return `${j.id} "${j.title}": ${describeWhen(j.when)}${j.paused ? ', PAUSED' : ''}, notify ${j.notify}; next ${j.paused ? '(paused)' : j.nextRun ? localTime(j.nextRun) : 'none (done)'}${last ? `; last run ${localTime(last.at)}: ${last.status}${last.summary ? ` (${last.summary.slice(0, 140)})` : ''}` : ''}`;
+      return `${j.id} "${j.title}": ${describeWhen(j.when)}${j.paused ? ', PAUSED' : ''}, notify ${j.notify}${j.deliver === 'chat' ? ', reports into the chat it was set up from' : ''}; next ${j.paused ? '(paused)' : j.nextRun ? localTime(j.nextRun) : 'none (done)'}${last ? `; last run ${localTime(last.at)}: ${last.status}${last.summary ? ` (${last.summary.slice(0, 140)})` : ''}` : ''}`;
     };
     const need = () => { const id = String(a.id ?? ''); if (!S.get(id)) throw new Error(`no scheduled job "${id}"; schedule list shows them`); return id; };
     const notify = a.notify === 'problems' ? 'problems' as const : a.notify === 'always' ? 'always' as const : undefined;
@@ -1125,16 +1314,23 @@ export class Agents {
       case 'create': {
         const w = when();
         if (!w) throw new Error('create needs one of: cron, every_minutes, at');
-        const j = S.create({ title: String(a.title ?? ''), prompt: String(a.prompt ?? ''), when: w, notify, workspace: run.workspace, createdIn: run.threadId });
-        return `Scheduled: ${show(j)}. It runs as its own automated chat ("${j.title}" under Scheduled in the sidebar), and the user gets a notification ${j.notify === 'problems' ? 'when a run finds something that needs them' : 'with each result'}. ${now()}`;
+        // Reminders and follow-ups (a one-off) come back to the chat that asked for them, as Ankr's message.
+        const fromChat = !!run.threadId && !(this.runs.get(run.id.split('.')[0]) ?? run).scheduled;
+        const deliver = fromChat && (a.deliver === 'chat' || (a.deliver !== 'job' && w.kind === 'at')) ? 'chat' as const : undefined;
+        const j = S.create({ title: String(a.title ?? ''), prompt: String(a.prompt ?? ''), when: w, notify, workspace: run.workspace, createdIn: run.threadId, deliver });
+        const where = j.deliver === 'chat'
+          ? `Its report arrives in this chat as your message (written to the user directly), and the user gets a notification ${j.notify === 'problems' ? 'when there is something to report' : 'each time'}.`
+          : `It runs as its own automated chat ("${j.title}" under Scheduled in the sidebar), and the user gets a notification ${j.notify === 'problems' ? 'when a run finds something that needs them' : 'with each result'}.`;
+        return `Scheduled: ${show(j)}. ${where} ${now()}`;
       }
       case 'list': {
         const jobs = S.list().filter((j) => !j.builtin);
-        const beat = S.list().find((j) => j.builtin);
-        return `${now()}\n${jobs.length ? jobs.map(show).join('\n') : 'No scheduled jobs.'}\n\nHeartbeat (${beat ? describeWhen(beat.when) : 'off'}), checks in HEARTBEAT.md:\n${hb()}`;
+        const beat = S.list().find((j) => j.builtin === 'heartbeat');
+        const ci = S.list().find((j) => j.builtin === 'checkin');
+        return `${now()}\n${jobs.length ? jobs.map(show).join('\n') : 'No scheduled jobs.'}\n\nHeartbeat (${beat ? describeWhen(beat.when) : 'off'}), checks in HEARTBEAT.md:\n${hb()}\n\nCheck-in (you looking for something worth bringing up): ${ci ? `${describeWhen(ci.when)}${ci.paused ? ', PAUSED' : ''}` : 'off (proactive.checkInMin)'}.`;
       }
       case 'update': {
-        const j = S.update(need(), { title: a.title != null ? String(a.title) : undefined, prompt: a.prompt != null ? String(a.prompt) : undefined, when: when(), notify, paused: typeof a.paused === 'boolean' ? a.paused : undefined });
+        const j = S.update(need(), { title: a.title != null ? String(a.title) : undefined, prompt: a.prompt != null ? String(a.prompt) : undefined, when: when(), notify, paused: typeof a.paused === 'boolean' ? a.paused : undefined, deliver: a.deliver === 'chat' || a.deliver === 'job' ? a.deliver : undefined });
         return `Updated: ${show(j)}. ${now()}`;
       }
       case 'delete': {
@@ -1277,6 +1473,8 @@ ${list || '(none yet)'}${kind === 'orchestrator'
     if (!q) { this.questions.delete(rootId); return; }
     if (q.shown) return;
     q.shown = true;
+    const root = this.runs.get(rootId);
+    if (root?.threadId && !root.scheduled) this.questionHooks.asked?.({ threadId: root.threadId, chat: root.title, question: q.question });
     this.emit(q.run, { type: 'question', id: q.id, question: q.question, ...(q.options?.length ? { options: q.options, multiSelect: q.multiSelect } : {}), ...(q.context ? { context: q.context } : {}), ...(queue.length > 1 ? { waiting: queue.length - 1 } : {}) });
   }
 
@@ -1298,6 +1496,8 @@ ${list || '(none yet)'}${kind === 'orchestrator'
         signal.removeEventListener('abort', onAbort);
         const i = queue.indexOf(q);
         if (i >= 0) queue.splice(i, 1);
+        const threadId = this.runs.get(rootId)?.threadId;
+        if (!queue.length && threadId) this.questionHooks.settled?.(threadId);
         this.showNextQuestion(rootId);
       };
       const onAbort = () => { leave(); reject(new Error('stopped')); };
@@ -1551,6 +1751,7 @@ ${this.workersSection()}${this.tierGuide()}${this.throughputNote()}
 
 ## Scheduled work
 - Use schedule create for later or recurring work. Include hosts, paths, thresholds and reporting instructions because each job runs in its own chat. Use notify "problems" for monitoring and "always" for digests or reminders. Use schedule watch for open-ended checks without a fixed time.
+- For reminders and follow-ups ("remind me", "check back on this tomorrow"), schedule create with at: its report arrives in this chat as your message. When you promise to follow up on something, schedule it rather than relying on the user to come back.
 - Use local time. The timestamp on the latest message is now. Confirm what runs when and the next run. Missed jobs run once when Ankr wakes or restarts.
 
 ## Reports
@@ -2031,6 +2232,7 @@ ${await this.memory.read()}`;
     if (run.deadline && run.deadline - now > FINAL_GATE_MIN_MS + 5000) gateAt(Math.max(0, run.deadline - now - FINAL_GATE_MAX_MS));
     this.busyThreads.add(req.threadId);
     this.lastActivity = Date.now();
+    if (req.priority !== 'background') this.lastUserRun = Date.now();
     /** The user message this run answers: where its part of the history starts (for the archive). */
     let opener: Turn | undefined;
     (async () => {
@@ -2116,6 +2318,8 @@ ${await this.memory.read()}`;
 
   private toolsFor(kind: Kind, run?: Run) {
     let defs = this.baseTools(kind);
+    // Automated runs may speak first.
+    if (kind === 'orchestrator' && run?.id && (this.runs.get(run.id.split('.')[0]) ?? run).scheduled) defs = [...defs, REACH_OUT_TOOL];
     // Strict delegation, but a required file is missing and no subagent can make it in time: the orchestrator writes it.
     if (kind === 'orchestrator' && this.strict && run?.rescue) defs = [...defs, ...this.baseTools('subagent').filter((t) => WRITE_TOOLS.has(t.function.name) && !defs.some((d) => d.function.name === t.function.name))];
     if(this.perf.teams && !run?.offline) {
@@ -3316,10 +3520,12 @@ ${await this.memory.read()}`;
         }
       }
       case 'ask_user':
-        if ((this.runs.get(run.id.split('.')[0]) ?? run).scheduled) throw new Error('this is an automated scheduled run: nobody can answer now. Make a sensible assumption and say what you assumed, or put the open question in your report.');
+        if ((this.runs.get(run.id.split('.')[0]) ?? run).scheduled) throw new Error('this is an automated scheduled run: nobody can answer now. Make a sensible assumption and say what you assumed, or put the open question in your report (or, if it needs a conversation, reach_out).');
         return this.ask(run, a);
       case 'schedule':
         return this.scheduleTool(run, a);
+      case 'reach_out':
+        return this.reachOutTool(run, a);
       case 'memory_read':
         return this.memory.read(a.path, Number(a.offset) || 1, Number(a.limit) || 400);
       case 'memory_search':

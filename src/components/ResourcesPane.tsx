@@ -244,7 +244,8 @@ function VoiceSettingsView() {
   return (
     <div className="res-voice">
       <div className="side-label">Voice</div>
-      <label className="res-check"><input type="checkbox" checked={v.speakReplies} onChange={(e) => setVoiceSettings({ speakReplies: e.target.checked })} /> Read replies aloud</label>
+      <label className="res-check"><input type="checkbox" checked={v.speakSpoken} onChange={(e) => setVoiceSettings({ speakSpoken: e.target.checked })} /> Answer out loud when I talk (push to talk)</label>
+      <label className="res-check"><input type="checkbox" checked={v.speakReplies} onChange={(e) => setVoiceSettings({ speakReplies: e.target.checked })} /> Read every reply aloud</label>
       <div className="res-add-row">
         <select value={v.replyVoice} onChange={(e) => setVoiceSettings({ replyVoice: e.target.value })} aria-label="Reply voice">
           <option value="">System voice</option>
@@ -252,7 +253,7 @@ function VoiceSettingsView() {
         </select>
         <button className="btn sm" type="button" onClick={() => speaker.say('This is how replies will sound.')}>Test</button>
       </div>
-      <div className="res-dim">Dictation: the mic in a chat's composer, or hold Ctrl+Shift+Space. It uses the node's Whisper server (whisper-server on port 8178, or WHISPER_URL).</div>
+      <div className="res-dim">Talk: hold the Copilot key (from any window, in the desktop app) or Ctrl+Shift+Space, and let go to send. The mic in the composer dictates without sending. Both use the node's Whisper server (whisper-server on port 8178, or WHISPER_URL).</div>
     </div>
   );
 }

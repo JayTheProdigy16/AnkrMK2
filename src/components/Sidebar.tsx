@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useDispatch, isBusy, wsFolder, type Pane, type State } from '../lib/store';
 import { forgetChat, openScheduled } from '../lib/agent';
 import { useSchedules, schedOp } from '../lib/nodes';
 import type { Job } from '../../server/types';
 import { openMemory, openResources } from './PaneArea';
+import { InboxButton, useUnreadChats } from './Inbox';
 import * as I from './Icons';
 
 /** "in 12 min", "in 3h 5m", "Fri 08:00": when a scheduled job runs next. */
@@ -39,14 +40,14 @@ function Scheduled({ seen }: { seen: Record<string, number> }) {
         const dot = running ? 's-streaming' : last?.status === 'error' ? 's-error' : last?.status === 'attention' ? 's-waiting' : last ? 's-done' : 's-idle';
         const meta = job.paused ? 'paused' : running ? 'running' : job.when.kind === 'manual' ? (job.queue?.length ? `${job.queue.length} queued` : 'on trigger') : job.nextRun ? until(job.nextRun) : 'done';
         const tip = [
-          job.builtin ? 'Heartbeat: the standing checks in HEARTBEAT.md' : job.prompt.slice(0, 300),
+          job.builtin === 'heartbeat' ? 'Heartbeat: the standing checks in HEARTBEAT.md' : job.builtin === 'checkin' ? 'Check-in: Ankr looks over recent chats and memory for something worth bringing up, and starts a chat about it if there is (proactive in node.json)' : job.prompt.slice(0, 300),
           last ? `Last run ${new Date(last.at).toLocaleString()}: ${last.status}${last.summary ? ` · ${last.summary}` : ''}` : 'Not run yet',
           job.nextRun && !job.paused ? `Next: ${new Date(job.nextRun).toLocaleString()}` : '',
         ].filter(Boolean).join('\n');
         return (
           <button key={`${node}:${job.id}`} className={`tree-row sched-row${job.paused ? ' paused' : ''}`} onClick={() => void openScheduled(d, node, job)} title={tip}>
             <span className={`status-dot ${dot}`} />
-            <span className="tree-name">{job.builtin ? 'Heartbeat' : job.title}</span>
+            <span className="tree-name">{job.builtin === 'heartbeat' ? 'Heartbeat' : job.title}</span>
             {unread > 0 && <span className="sched-badge" title={`${unread} new result${unread === 1 ? '' : 's'}`}>{unread}</span>}
             <span className="tree-meta">{meta}</span>
             {!running && <span className="row-x" role="button" title="Run now" onClick={(e) => op(e, node, 'run', job)}>▶</span>}
@@ -64,13 +65,34 @@ function ago(t: number) {
   return m < 1 ? 'now' : m < 60 ? `${m}m` : m < 60 * 24 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
 
+/** The Agents section's tree for a workspace: its panes oldest first, the top-level rows, and each row's children. */
+function agentTree(state: State, wsId: string) {
+  const panes = Object.values(state.panes).filter((p) => p.ws === wsId).sort((a, b) => a.createdAt - b.createdAt);
+  const roots = panes.filter(p => !['resources','memory','artifacts'].includes(p.kind)).filter((p) => !p.parentId || !state.panes[p.parentId]);
+  const kids = (id: string) => panes.filter((p) => p.parentId === id);
+  return { panes, roots, kids };
+}
+
+/** The active workspace's chats in the order the sidebar lists them (each followed by its subagents). */
+export function chatOrder(state: State): string[] {
+  const { roots, kids } = agentTree(state, state.activeWs);
+  const out: string[] = [];
+  const walk = (p: Pane) => { if (p.kind === 'chat') out.push(p.id); kids(p.id).forEach(walk); };
+  roots.forEach(walk);
+  return out;
+}
+
 export function Sidebar({ state, resize }: { state: State; resize: (width: number) => void }) {
   const d = useDispatch();
   const ws = state.workspaces.find((w) => w.id === state.activeWs)!;
-  const panes = Object.values(state.panes).filter((p) => p.ws === ws.id).sort((a, b) => a.createdAt - b.createdAt);
+  const { panes, roots, kids } = agentTree(state, ws.id);
   const chats = panes.filter(p => p.kind === 'chat');
-  const roots = panes.filter(p => !['resources','memory','artifacts'].includes(p.kind)).filter((p) => !p.parentId || !state.panes[p.parentId]);
-  const kids = (id: string) => panes.filter((p) => p.parentId === id);
+  const unread = useUnreadChats();
+  const scroll = useRef<HTMLDivElement>(null);
+  // Keep the selected chat in view (arrow-key swapping can move it off screen).
+  useEffect(() => {
+    if (ws.focus) scroll.current?.querySelector(`[data-chat-row="${CSS.escape(ws.focus)}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [ws.focus]);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   // Closed chats from this workspace, plus any whose workspace is gone.
@@ -81,13 +103,15 @@ export function Sidebar({ state, resize }: { state: State; resize: (width: numbe
     <div key={p.id}>
       <button
         title={p.title}
+        data-chat-row={p.id}
         className={`tree-row${ws.focus === p.id ? ' active' : ''}${p.kind !== 'chat' ? '' : p.parentId ? ' sub' : ' pilot'}`}
         style={{ paddingLeft: 10 + depth * 14, '--h': p.hue } as React.CSSProperties}
-        onClick={() => d({ type: 'focus', id: p.id })}
+        onClick={() => d({ type: 'show', id: p.id })}
       >
         {depth > 0 && <span className="tree-elbow" />}
         {p.kind === 'report' ? <I.Doc /> : p.status === 'idle' ? (p.parentId ? <I.Branch /> : <I.Chat />) : <span className={'status-dot s-' + p.status} />}
         <span className="tree-name">{p.title}</span>
+        {unread[p.id] > 0 && <span className="sched-badge" title={`${unread[p.id]} unread in the inbox`}>{unread[p.id]}</span>}
         <span className="tree-meta">{p.kind === 'report' ? 'doc' : p.kind === 'resources' ? 'mon' : p.kind === 'tasks' ? `${p.tasks?.filter((t) => t.status === 'done').length ?? 0}/${p.tasks?.length ?? 0}` : p.status === 'asking' ? 'reply' : p.status === 'error' ? 'failed' : isBusy(p.status) ? p.status : ''}</span>
       </button>
       {kids(p.id).map(k => row(k, depth + 1))}
@@ -99,8 +123,9 @@ export function Sidebar({ state, resize }: { state: State; resize: (width: numbe
       <div className="brand">
         <I.Anchor width={18} height={18} />
         <span>Ankr</span>
+        <InboxButton />
       </div>
-      <div className="side-scroll">
+      <div className="side-scroll" ref={scroll}>
         <details className="side-fold" open>
           <summary>Workspaces</summary>
           {state.workspaces.map((w) => {

@@ -6,6 +6,8 @@
  * at the left and the stage at the right, with the applications the agent works in (its workers,
  * the files it wrote, its commands) live, or one pane in front. The shelf holds everything open.
  */
+import { DictationLine, MicButton, useDictation } from './Dictation';
+import { markSpoken } from '../lib/voice';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, uid, isBusy, makePane, wsFolder, type Message, type Pane, type State } from '../lib/store';
 import { agentChat, composition, describeStep, greeting, ringState, shelfPanes, stageItems, threadItems, type RingState, type StageItem, type StepApp, type TermEntry } from '../lib/agentic';
@@ -18,6 +20,7 @@ import { PaneBody, openResources } from './PaneArea';
 import { appName, stageWindow, windowLabels, useBackdrop, useDesktopWindows, useWindowShot } from '../lib/desktop';
 import type { DesktopWindow } from '../../server/types';
 import * as I from './Icons';
+import { InboxButton } from './Inbox';
 import '../agentic.css';
 
 type IconC = (p: React.SVGProps<SVGSVGElement>) => React.ReactElement;
@@ -138,6 +141,7 @@ export function AgenticWorkspace({ state }: { state: State }) {
             <b>Ankr</b>
             <span className={'ag-state s-' + ring.ring}>{ring.label}</span>
           </div>
+          <InboxButton />
           {comp !== 'quiet' && <button className="ag-ghost" title="Start a new conversation" disabled={busy} onClick={() => d({ type: 'agentChat', id: null })}><I.Plus /> New</button>}
         </div>
         {comp === 'quiet' && <div className="ag-greeting">{greeting()}<span>What should we work on?</span></div>}
@@ -209,7 +213,7 @@ const AgentLine = memo(function AgentLine({ m }: { m: Message }) {
   const html = useMemo(() => md(m.text, !m.streaming), [m.text, m.streaming]);
   return (
     <div className={'ag-line agent' + (m.streaming ? ' streaming' : '')}>
-      <label>Ankr{m.by?.model && !m.streaming ? <span title={'on ' + m.by.engine}> · {m.by.model}</span> : null}</label>
+      <label>Ankr{m.outreach ? <span title="Ankr started this on its own"> · reached out · {m.outreach}</span> : null}{m.by?.model && !m.streaming ? <span title={'on ' + m.by.engine}> · {m.by.model}</span> : null}</label>
       {m.reasoning && !m.text && m.streaming && <div className="ag-thinking">Thinking · {m.reasoning.split(/\s+/).length} words</div>}
       {m.reasoning && (m.text || !m.streaming) && <details className="ag-reason"><summary>Thought for {m.reasoning.split(/\s+/).length} words</summary><div>{m.reasoning}</div></details>}
       {m.text && <div className="md" dangerouslySetInnerHTML={{ __html: html }} />}
@@ -265,6 +269,9 @@ function Field({ chat, wsId, wsName, question, inputRef, connected }: {
     else if (chat) d({ type: 'patchPane', id: chat.id, patch: { draft: v } });
     else setFresh(v);
   };
+  // Dictation: each finished utterance is added to the field, to edit and send (never sent by itself).
+  const dictation = useDictation(chat?.node, (text) => setValue(value.trim() ? `${value.replace(/\s*$/, '')} ${text}` : text), true,
+    (text) => sendText(value.trim() ? `${value.trim()} ${text}` : text, true));
 
   useLayoutEffect(() => {
     const el = inputRef.current;
@@ -282,8 +289,9 @@ function Field({ chat, wsId, wsName, question, inputRef, connected }: {
     inputRef.current?.focus({ preventScroll: true });
   };
 
-  const send = () => {
-    const text = value.trim();
+  const send = () => sendText(value);
+  function sendText(raw: string, spoken = false) {
+    const text = raw.trim();
     if ((!text && !reply.choices.length) || answering || !connected) return;
     if (question) {
       const choices = reply.choices.map((c) => '- ' + c).join('\n');
@@ -301,9 +309,10 @@ function Field({ chat, wsId, wsName, question, inputRef, connected }: {
     d({ type: 'pushMsg', pane: pane.id, msg: { id: uid('m'), role: 'user', text, ts: Date.now() } });
     const title = pane.title === 'New chat' ? autoTitle(text) : pane.title;
     d({ type: 'patchPane', id: pane.id, patch: { draft: '', title } });
+    if (spoken) markSpoken(pane.id);
     if (busy && !isMemoryCommand(text)) steer(d, pane, text, wsName);
     else run(d, { ...pane, title }, text, wsName);
-  };
+  }
 
   const suggestions = !question && value.startsWith('/') && !value.includes(' ') ? COMMANDS.filter((c) => c.cmd.startsWith(value)) : [];
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -332,10 +341,12 @@ function Field({ chat, wsId, wsName, question, inputRef, connected }: {
         </button>
       ))}</div>}
       <div className={'ag-field' + (busy ? ' busy' : '')}>
+        <DictationLine s={dictation} />
         <textarea ref={inputRef} rows={1} value={value} readOnly={!!question && answering}
           aria-label={question ? 'Answer Ankr' : 'Ask Ankr'}
           placeholder={!connected ? 'Node offline. Your draft is kept.' : question ? 'Type your answer…' : busy ? 'Add direction, or press Esc to stop…' : 'Ask Ankr anything…'}
           onChange={(e) => setValue(e.target.value)} onKeyDown={onKey} />
+        <MicButton s={dictation} />
         {busy && chat?.runId && !value.trim()
           ? <button className="ag-send stop" title="Stop (Esc)" onClick={() => stop(chat, d)}><span className="stop-sq" /></button>
           : <button className="ag-send" title={question ? 'Answer (Enter)' : busy ? 'Send direction (Enter)' : 'Send (Enter)'} onClick={send}

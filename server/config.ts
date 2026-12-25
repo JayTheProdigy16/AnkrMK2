@@ -67,8 +67,15 @@ export interface NodeConfig {
   heartbeatMin?: number;
   /** Which engines do what (see Routing). Unset: any engine, least busy first. */
   routing?: Routing;
-  /** Where results of scheduled/triggered runs go when no Ankr window may be open (see notify.ts). */
+  /** Where notices go beyond Ankr's windows: phone (ntfy), webhook, desktop popups; quiet hours, links (see notify.ts, notices.ts). */
   notify?: import('./notify.ts').NotifyConfig;
+  /**
+   * Ankr speaking first. checkInMin: minutes between check-ins, where Ankr looks over recent chats and
+   * memory for one thing worth bringing up (a follow-up, a reminder, a finding) and starts a chat about
+   * it if there is; 0 turns them off. Default 180. maxPerDay: most check-in messages a day (default 3).
+   * Check-ins keep to notify.quietHours, or 22:00-08:00 when none are set.
+   */
+  proactive?: { checkInMin?: number; maxPerDay?: number };
   /** Model thinking (reasoning) per kind of agent: "on" (default) or "off". Off answers sooner and
    *  generates fewer tokens, at some cost to judgment; applies within seconds of editing node.json. */
   thinking?: Partial<Record<'orchestrator' | 'subagent' | 'reviewer', 'on' | 'off'>>;

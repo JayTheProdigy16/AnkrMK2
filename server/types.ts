@@ -309,8 +309,14 @@ export type ClientMsg =
   /** Agentic Mode and the node's own desktop (desktop.ts): its windows, their pictures, bringing one
    *  forward or onto the stage (`rect` in desktop coordinates), and giving staged windows back. */
   | { t: 'desktop'; id: string; op: 'windows' | 'shot' | 'screen' | 'front' | 'stage' | 'restore'; pid?: number; window?: number; max?: number; rect?: { x: number; y: number; w: number; h: number } }
-  /** Dictation: a WAV clip (base64) for the node's Whisper server. Answered with { t: 'transcribe', id, text | error }. */
-  | { t: 'transcribe'; id: string; audio: string };
+  /** Dictation: a WAV clip (base64) for the node's Whisper server, and what it is for (final when
+   *  unset; see ClipKind). Answered with { t: 'transcribe', id, text | error }. With cancel, the
+   *  clip of that id is no longer wanted (no answer comes). */
+  | { t: 'transcribe'; id: string; audio?: string; kind?: 'final' | 'early' | 'partial'; cancel?: boolean }
+  /** Mark notices read: these ids, everything about a chat, or all of them. Every window's inbox follows. */
+  | { t: 'noticeRead'; ids?: string[]; threadId?: string; all?: boolean }
+  /** Is someone at this window (visible, with input lately)? Decides "away" pushes to the phone. */
+  | { t: 'presence'; active: boolean };
 
 export type ServerMsg =
   /** `ui`: the UI build this node serves (see uiBuild in index.ts). */
@@ -342,6 +348,10 @@ export type ServerMsg =
   | { t: 'transcribe'; id: string; text?: string; error?: string }
   /** An agent's speak tool: say this (the window's speech voices) or play this audio. */
   | { t: 'speak'; text?: string; voice?: string; audio?: { format: 'wav' | 'pcm'; data: string } }
+  /** The inbox (newest last): on connect and whenever read state changes. */
+  | { t: 'notices'; items: Notice[] }
+  /** One new notice, live: windows alert (toast, popup) only for these. */
+  | { t: 'notice'; item: Notice }
   | { t: 'error'; message: string };
 
 /** A real window on the desktop the node owns (desktop.ts). */
@@ -494,7 +504,11 @@ export interface Job {
   nextRun: number | null;
   /** The chat it was created from, if any. */
   createdIn?: string;
-  builtin?: 'heartbeat';
+  /** heartbeat: HEARTBEAT.md's standing checks. checkin: Ankr looks for something worth bringing up (proactive.checkInMin). */
+  builtin?: 'heartbeat' | 'checkin';
+  /** chat: each report is posted into the chat the job was created in (createdIn), as Ankr's message
+   *  (reminders, follow-ups). Unset: reports stay in the job's own chat under Scheduled. */
+  deliver?: 'chat';
   /** Triggered prompts waiting for the current run to finish (kept across restarts: at-least-once). */
   queue?: string[];
   /** Heartbeat: which checks were failing when last reported, and when (to report changes, not repeats). */
@@ -502,4 +516,33 @@ export interface Job {
   alertAt?: number;
   /** Recent runs, newest last. */
   runs: JobRun[];
+}
+
+// ───────── the inbox (see notices.ts) ─────────
+
+/** Something Ankr told the user. Kept on the node, so every window shows the same inbox and read state. */
+export interface Notice {
+  id: string;
+  at: number;
+  /** message: Ankr started (or continued) a conversation on its own. result: a scheduled or triggered
+   *  run's report. question: an agent is waiting for an answer. alert: about the node itself. */
+  kind: 'message' | 'result' | 'question' | 'alert';
+  title: string;
+  /** A preview, plain text. */
+  body: string;
+  urgent?: boolean;
+  /** The chat it is about: opening the notice opens it. */
+  threadId?: string;
+  jobId?: string;
+  /** What it came from: "Check-in", a job's title, a chat's title. */
+  source?: string;
+  /** message: what Ankr wrote in full, the chat's title and workspace, and whether it started that chat. */
+  text?: string;
+  chat?: string;
+  workspace?: string;
+  fresh?: boolean;
+  /** When the user read it (in any window). */
+  read?: number;
+  /** Arrived in quiet hours: pushed in the digest when they end, unless read by then. */
+  held?: boolean;
 }

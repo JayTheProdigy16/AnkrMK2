@@ -5,7 +5,7 @@
  */
 import type { Dispatch } from 'react';
 import { currentState, makePane, uid, wsFolder, type Action, type Pane, type RunRecord, type Question, type State } from './store';
-import { speakable, speaker, voiceSettings } from './voice';
+import { speakable, speaker, takeSpoken, voiceSettings } from './voice';
 import { startRun, followRun, follow, stopRun, steerRun, isFollowing, forgetThread, hasNode, memoryCommand, nodeFor, runLog } from './nodes';
 import type { Job, JobRun, RunEvent } from '../../server/types';
 import { notifyMemory } from './memoryNotice';
@@ -291,7 +291,11 @@ function bind(d: D, pane: Pane, root: boolean, replay = false): RunEventHandler 
         if (replay) { status({ status: 'done', note: 'finished', runId: undefined }); break; }
         status({ status: root ? 'idle' : 'done', note: root ? undefined : 'returned to parent', runId: undefined, runSeen: undefined });
         if (root) sendAfterRun(d, pane, runId);
-        if (root && !history && voiceSettings().speakReplies && said.trim()) speaker.say(speakable(said));
+        if (root && !history && said.trim()) {
+          const spoken = takeSpoken(pane.id);
+          const v = voiceSettings();
+          if (v.speakReplies || (spoken && v.speakSpoken)) speaker.say(speakable(said));
+        }
         if (parent && handoffStatus === 'cancelled') d({ type: 'closePane', id: pane.id, auto: true });
         else if (!root) closeSoon(d, pane.id);
         else tidyTasksSoon(d, pane.id);
@@ -532,7 +536,8 @@ export async function openScheduled(d: D, node: string, job: Job) {
   if (!pane) {
     pane = makePane({ id: job.threadId, ws: s.activeWs, title: `⏰ ${job.title}`, node, model: 'scheduled' });
     d({ type: 'addPanes', panes: [pane], focus: true });
-    if (job.builtin) sys(d, pane.id, 'The heartbeat: standing checks from HEARTBEAT.md, run every so often. It stays quiet unless something needs you.');
+    if (job.builtin === 'heartbeat') sys(d, pane.id, 'The heartbeat: standing checks from HEARTBEAT.md, run every so often. It stays quiet unless something needs you.');
+    else if (job.builtin === 'checkin') sys(d, pane.id, 'The check-in: every so often Ankr looks over recent chats and memory for one thing worth bringing up (a follow-up, a reminder, a finding). When there is one, it starts a new chat with you about it; the looks themselves show here.');
     else sys(d, pane.id, `Scheduled job · ${job.notify === 'problems' ? 'notifies only when something needs you' : 'reports every run'}. Each run is an automated run of this task:\n\n${job.prompt}`);
   } else {
     d({ type: 'focus', id: pane.id });

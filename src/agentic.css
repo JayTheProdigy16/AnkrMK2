@@ -151,6 +151,9 @@ span.ag-chip { cursor: default; }
 .ag-field textarea { flex: 1; resize: none; border: 0; outline: 0; background: none; font-size: 15.5px; line-height: 1.5; padding: 8px 0; max-height: 200px; }
 .ag-field textarea::placeholder { color: var(--fg-3); }
 .ag-send { flex: none; width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: var(--accent); color: #1a1206; transition: opacity 0.15s, transform 0.15s; }
+.ag-field .mic { width: 40px; height: 40px; --hc: var(--accent); }
+.ag-field .mic.on { color: #1a1206; }
+.ag-field-wrap .dictation { left: 20px; right: 20px; background: var(--glass); border-color: var(--glass-line); backdrop-filter: blur(18px); }
 .ag-send:disabled { opacity: 0.3; cursor: default; }
 .ag-send:not(:disabled):hover { transform: scale(1.05); }
 .ag-send.stop { background: rgb(255 255 255 / 0.1); color: var(--fg); border: 1px solid var(--glass-line); }

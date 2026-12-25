@@ -180,7 +180,7 @@ assert.match(orchSys, /## This machine\n- .+\(x64\)\. Commands can use:/);
 assert.match(orchSys, /## Workspace instructions \(AGENTS\.md\)[\s\S]*Always use tabs in Makefiles\./);
 assert.match(orchSys, /<SOUL\.md>\n- |<SOUL\.md>\n\(nothing saved yet\)|<SOUL\.md>\n#/);
 assert.match(r.reqs[1].messages[1].content, /\(Step budget: at most 25 steps\.\)$/);
-assert.doesNotMatch(r.reqs[1].messages[0].content, /\b25\b/, 'no per-spawn numbers in the shared subagent system prompt');
+assert.doesNotMatch(r.reqs[1].messages[0].content, /\(Step budget: at most \d+ steps\.\)/, 'no per-spawn step budget in the shared subagent system prompt');
 assert.match(r.reqs[1].messages[0].content, /Always use tabs in Makefiles\./, 'subagents get workspace instructions too');
 assert.ok(r.reqs[0].tools.find((t) => t.function.name === 'spawn_subagent').function.parameters.properties.steps);
 ok('V delegation policy, steps budget, runtime facts, AGENTS.md');

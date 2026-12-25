@@ -30,3 +30,30 @@ Thumbs.db
 # Nix store links for the desktop app (rebuilt with nix-build)
 desktop/.electron
 desktop/.node
+
+# Backups / merge leftovers (the README backup command drops a token-filled
+# tarball into the current folder — never commit one)
+*.tgz
+*.bak
+*.orig
+*.rej
+*.tmp
+
+# Local Ankr data if run from inside the checkout
+/.ankr/
+/ankr/
+/node.json
+
+# Claude Code local state
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Credentials / keys
+*.pem
+*.key
+.npmrc
+
+# Nix / tooling
+result*
+.direnv/
+coverage/

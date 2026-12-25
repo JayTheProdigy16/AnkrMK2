@@ -4,7 +4,7 @@
  * Exposed as an external store so only the components that show live stats re-render each second.
  */
 import { useSyncExternalStore } from 'react';
-import type { MemoryChange, ChatRequest, ClientMsg, FileContent, FileEntry, Job, JobRun, Policy, RunEvent, RunRequest, ServerMsg, Snapshot, Task } from '../../server/types';
+import type { MemoryChange, ChatRequest, ClientMsg, FileContent, FileEntry, Job, JobRun, Notice, Policy, RunEvent, RunRequest, ServerMsg, Snapshot, Task } from '../../server/types';
 
 export interface NodeConn {
   id: string;
@@ -70,7 +70,7 @@ function connect(id: string, delay = 1000) {
   try { ws = new WebSocket(wsUrl(n)); } catch (e) { patch(id, { state: 'offline', error: (e as Error).message }); return; }
   sockets.set(id, ws);
   const send = (m: ClientMsg) => ws.send(JSON.stringify(m));
-  ws.onopen = () => send({ t: 'hello', token: n.token });
+  ws.onopen = () => { send({ t: 'hello', token: n.token }); send({ t: 'presence', active: present() }); };
   ws.onmessage = (ev) => {
     const m: ServerMsg = JSON.parse(ev.data);
     if (m.t === 'ready') {
@@ -108,6 +108,11 @@ function connect(id: string, delay = 1000) {
       schedListeners.forEach((l) => l());
     } else if (m.t === 'schedRun' || m.t === 'schedDone') {
       schedHandlers.forEach((h) => h(id, m.t === 'schedRun' ? 'began' : 'ended', m.job, m.run));
+    } else if (m.t === 'notices') {
+      setNotices(id, m.items);
+    } else if (m.t === 'notice') {
+      setNotices(id, [...(inbox[id] ?? []).filter((x) => x.id !== m.item.id), m.item]);
+      noticeHandlers.forEach((h) => h(id, m.item));
     } else if (m.t === 'files' || m.t === 'file' || m.t === 'steer' || m.t === 'answer' || m.t === 'memory' || m.t === 'runlog' || m.t === 'schedOp' || m.t === 'mem' || m.t === 'tasksFor' || m.t === 'desktop' || m.t === 'transcribe') {
       pending.get(m.id)?.done(m);
     }
@@ -341,6 +346,7 @@ export function nodeFor(node?: string): string | undefined {
 let schedules: Record<string, Job[]> = {};
 const schedListeners = new Set<() => void>();
 const schedHandlers = new Set<(node: string, kind: 'began' | 'ended', job: Job, run: JobRun) => void>();
+export const schedulesNow = () => schedules;
 export const useSchedules = () => useSyncExternalStore((l) => { schedListeners.add(l); return () => schedListeners.delete(l); }, () => schedules);
 /** Scheduled runs starting and finishing, on any node (App wires this to panes and notifications). */
 export function onScheduled(h: (node: string, kind: 'began' | 'ended', job: Job, run: JobRun) => void) {
@@ -349,6 +355,51 @@ export function onScheduled(h: (node: string, kind: 'began' | 'ended', job: Job,
 }
 export function schedOp(node: string, op: 'pause' | 'resume' | 'run' | 'delete', jobId: string): Promise<void> {
   return request(node, { t: 'schedOp', id: `j${++reqSeq}`, op, jobId }, () => undefined);
+}
+
+// ───────── the inbox ─────────
+
+/** Notices per node, newest last (the node sends the list on connect and when read state changes). */
+let inbox: Record<string, Notice[]> = {};
+const inboxListeners = new Set<() => void>();
+const noticeHandlers = new Set<(node: string, n: Notice) => void>();
+function setNotices(node: string, items: Notice[]) {
+  inbox = { ...inbox, [node]: items };
+  inboxListeners.forEach((l) => l());
+}
+export const useNotices = () => useSyncExternalStore((l) => { inboxListeners.add(l); return () => inboxListeners.delete(l); }, () => inbox);
+export const noticesNow = () => inbox;
+/** A new notice arrived live (not the list sent on connect): App toasts or pops it up. */
+export function onNotice(h: (node: string, n: Notice) => void) { noticeHandlers.add(h); return () => { noticeHandlers.delete(h); }; }
+/** Mark notices read on their node (every window follows). Applied here at once. */
+export function markRead(node: string, sel: { ids?: string[]; threadId?: string; all?: boolean }) {
+  const items = inbox[node];
+  if (!items) return;
+  const hit = (x: Notice) => !x.read && (sel.all || sel.ids?.includes(x.id) || (!!sel.threadId && x.threadId === sel.threadId));
+  if (!items.some(hit)) return;
+  setNotices(node, items.map((x) => (hit(x) ? { ...x, read: Date.now(), held: undefined } : x)));
+  const ws = sockets.get(node);
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'noticeRead', ...sel } satisfies ClientMsg));
+}
+
+/** Is someone at this window: visible, with input in the last two minutes? */
+let lastInput = Date.now();
+const present = () => typeof document !== 'undefined' && document.visibilityState === 'visible' && Date.now() - lastInput < 120_000;
+let told: boolean | undefined;
+let toldAt = 0;
+/** Tell every node when that changes (and once a minute while it holds), so pushes to the phone wait while you're here. */
+function sayPresence(force = false) {
+  const now = present();
+  if (!force && now === told && (!now || Date.now() - toldAt < 60_000)) return;
+  told = now;
+  toldAt = Date.now();
+  for (const ws of sockets.values()) if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'presence', active: now } satisfies ClientMsg));
+}
+if (typeof window !== 'undefined') {
+  const input = () => { lastInput = Date.now(); sayPresence(); };
+  for (const ev of ['pointerdown', 'keydown', 'wheel', 'pointermove']) window.addEventListener(ev, input, { passive: true, capture: true });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') lastInput = Date.now(); sayPresence(true); });
+  setInterval(() => sayPresence(), 30_000);
 }
 
 /** Memory pane requests (see MemoryPane). */
@@ -399,17 +450,26 @@ const speakHandlers = new Set<(m: SpeakMsg) => void>();
 export function onSpeak(h: (m: SpeakMsg) => void) { speakHandlers.add(h); return () => { speakHandlers.delete(h); }; }
 
 /** A WAV clip (base64) to text, by the node's Whisper server. An aborted request is not waited for. */
-export function transcribeAudio(node: string | undefined, audio: string, signal?: AbortSignal): Promise<string> {
+export function transcribeAudio(node: string | undefined, audio: string, signal?: AbortSignal, kind: 'final' | 'early' | 'partial' = 'final'): Promise<string> {
   const id = nodeFor(node) ?? nodes.find((n) => n.state === 'online')?.id;
   if (!id) return Promise.reject(new Error('no node connected'));
-  const answer = request(id, { t: 'transcribe', id: `v${++reqSeq}`, audio }, (m) => {
+  if (signal?.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'));
+  const reqId = `v${++reqSeq}`;
+  // 30 s with Whisper, and time waiting behind the clips ahead of it.
+  const answer = request(id, { t: 'transcribe', id: reqId, audio, kind }, (m) => {
     if (m.t !== 'transcribe') throw new Error('unexpected reply');
     if (m.error) throw new Error(m.error);
     return m.text ?? '';
-  }, 35_000);
+  }, 60_000);
   if (!signal) return answer;
   return new Promise((resolve, reject) => {
-    const abort = () => reject(new DOMException('aborted', 'AbortError'));
+    const abort = () => {
+      // Not wanted any more: the node drops it, so Whisper is not kept busy with it.
+      pending.delete(reqId);
+      const ws = sockets.get(id);
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'transcribe', id: reqId, cancel: true }));
+      reject(new DOMException('aborted', 'AbortError'));
+    };
     if (signal.aborted) return abort();
     signal.addEventListener('abort', abort, { once: true });
     answer.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));

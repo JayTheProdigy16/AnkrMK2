@@ -27,10 +27,10 @@ import { EngineRegistry } from './engines.ts';
 import { Scheduler } from './scheduler.ts';
 import { Agents } from './agents.ts';
 import { listWorkspace, readWorkspaceFile } from './workspace.ts';
-import { notify } from './notify.ts';
+import { Notices, inQuiet } from './notices.ts';
 import { nodeSearch } from './websearch.ts';
 import { Desktop, setNodeDesktop } from './desktop.ts';
-import { transcribe, whisperUp, whisperUrl } from './voice.ts';
+import { transcribe, whisperUp, whisperUrl, WhisperLine, type ClipKind } from './voice.ts';
 import type { ChatEvent, ChatRequest, ClientMsg, HostInfo, Policy, RunEvent, ServerMsg, Snapshot } from './types.ts';
 
 const VERSION = '0.1.0';
@@ -57,19 +57,38 @@ function broadcast(m: ServerMsg) {
   for (const ws of sessions.values()) if (ws.readyState === ws.OPEN && (m.t !== 'snap' || ws.bufferedAmount < 1 << 20)) ws.send(text);
 }
 
+/** When someone was last at each window (presence): pushes to the phone wait for "away". */
+const presence = new Map<(m: ServerMsg) => void, number>();
+const AWAY_MS = 5 * 60_000;
+
+/** Where a push's link opens Ankr: notify.link, else this node's own UI on this machine. */
+function noticeLink(threadId?: string): string | undefined {
+  const base = cfg.notify?.link?.replace(/\/+$/, '') || (uiBuild() ? `http://${isLoopback(cfg.host) || cfg.host === '0.0.0.0' || cfg.host === '::' ? '127.0.0.1' : cfg.host}:${cfg.port}` : undefined);
+  return base ? `${base}/#${threadId ? `open=${encodeURIComponent(threadId)}` : 'inbox'}` : undefined;
+}
+
+/** The inbox: every notice, kept for every window, and pushed beyond them (notices.ts has the rules). */
+const notices = new Notices(join(ANKR_HOME, 'notices.json'), {
+  cfg: () => cfg.notify,
+  windows: () => ({ connected: sessions.size, active: [...presence.values()].some((t) => Date.now() - t < AWAY_MS) }),
+  link: noticeLink,
+  added: (item) => broadcast({ t: 'notice', item }),
+  changed: (items) => broadcast({ t: 'notices', items }),
+});
+notices.start();
+
 /** Fallback mode: a pool (pilot / capable / light) had none of its engines up and another stood in. One urgent alert
- *  per episode (desktop popup even with a window open, plus ntfy / webhook when configured), and one when a pool
+ *  per episode (a desktop popup even with a window open, plus ntfy / webhook when configured), and one when a pool
  *  engine is back up. */
 const fallbacks = new Map<string, { want: string[]; wantLabels: string; since: number }>();
 function fallbackAlert(f: { pool: string; want: string[]; wantLabels: string; used: string; title: string }) {
   if (fallbacks.has(f.pool)) return;
   fallbacks.set(f.pool, { want: f.want, wantLabels: f.wantLabels, since: Date.now() });
   console.log(`[ankrd] fallback: the ${f.pool} engine (${f.wantLabels}) is not up; ${f.used} stands in`);
-  void notify({ ...cfg.notify, desktop: cfg.notify?.desktop === false ? false : true }, {
-    title: `Ankr: ${f.pool} fallback`,
+  notices.add({
+    kind: 'alert', urgent: true, title: `${f.pool} fallback`,
     body: `The ${f.pool} engine (${f.wantLabels || 'none configured'}) is not up; "${f.title}" is running on ${f.used}.`,
-    urgent: true, data: { fallback: f.pool, want: f.want, used: f.used },
-  }, false);
+  });
 }
 setInterval(() => {
   for (const [pool, f] of fallbacks) {
@@ -78,20 +97,27 @@ setInterval(() => {
     fallbacks.delete(pool);
     const mins = Math.round((Date.now() - f.since) / 60000);
     console.log(`[ankrd] fallback over: ${back.map((e) => e.label).join(', ')} is up again`);
-    void notify({ ...cfg.notify, desktop: cfg.notify?.desktop === false ? false : true }, {
-      title: `Ankr: ${pool} engine back`,
+    notices.add({
+      kind: 'alert', title: `${pool} engine back`,
       body: `${back.map((e) => e.label).join(', ')} is up again${mins ? ` after ${mins} min` : ''}; new ${pool} work runs there.`,
-      data: { fallbackOver: pool },
-    }, false);
+    });
   }
 }, 15_000).unref();
 
-// Whisper for dictation and the transcribe tool: asked at start and every 5 minutes (it is a
-// separate server the user may start or stop; the tool is offered only while it answers).
+// Whisper for dictation and the transcribe tool: asked at start, then every 5 minutes while it
+// answers and every 20 seconds while it does not (it is a separate server, maybe on another
+// machine, that may start after ankrd; the tool is offered only while it answers). A clip that
+// could not reach it asks again at once.
 let whisper = false;
 const checkWhisper = async () => { const up = await whisperUp(cfg.voice); if (up !== whisper) console.log(`[ankrd] Whisper at ${whisperUrl(cfg.voice)} ${up ? 'answers: dictation and the transcribe tool are on' : 'is not answering'}`); whisper = up; };
-void checkWhisper();
-setInterval(() => void checkWhisper(), 300_000).unref();
+let whisperAsked = 0;
+const askWhisper = () => { whisperAsked = Date.now(); void checkWhisper(); };
+askWhisper();
+setInterval(() => { if (Date.now() - whisperAsked >= (whisper ? 300_000 : 20_000)) askWhisper(); }, 5_000).unref();
+// Dictation's clips, one at a time, the ones the windows dropped left out (WhisperLine).
+const whisperLine = new WhisperLine((audio, signal) => transcribe(audio, { cfg: cfg.voice, signal }).then(
+  (text) => { if (!whisper) askWhisper(); return text; },
+  (e) => { if (/^no Whisper server/.test((e as Error)?.message ?? '')) askWhisper(); throw e; }));
 
 const agents = new Agents(scheduler, {
   voice: { cfg: cfg.voice, up: () => whisper, speak: (r) => { broadcast({ t: 'speak', ...r }); return sessions.size; } },
@@ -105,15 +131,37 @@ const agents = new Agents(scheduler, {
   alerts: () => (lastHost?.disks ?? []).filter((d) => d.usedPct >= (cfg.policy.diskWarnPct ?? 90)).map((d) => `Disk ${d.mount} on this machine is ${d.usedPct}% full (${d.usedGiB} of ${d.totalGiB} GiB).`),
   engines: () => engines.statuses(),
   onFallback: (f) => fallbackAlert(f),
+  proactive: {
+    checkInMin: cfg.proactive?.checkInMin ?? 180,
+    maxPerDay: () => cfg.proactive?.maxPerDay,
+    // Check-ins keep to the quiet hours, or to the night when none are set: nobody wants a nudge at 3 a.m.
+    quiet: () => inQuiet(cfg.notify?.quietHours ?? '22:00-08:00'),
+    log: () => notices.list(),
+    reached: (o) => {
+      notices.add({
+        kind: 'message', title: o.chat, body: o.message.replace(/[#*_`>]/g, '').replace(/\s+/g, ' ').trim(), urgent: o.urgent,
+        threadId: o.threadId, jobId: o.jobId, source: o.source, text: o.message, chat: o.chat, workspace: o.workspace, fresh: o.fresh,
+      });
+    },
+  },
+  questions: {
+    asked: (q) => {
+      // Once per question, while it is unanswered.
+      if (notices.unread().some((n) => n.kind === 'question' && n.threadId === q.threadId && n.body === q.question.slice(0, 600))) return;
+      notices.add({ kind: 'question', title: `${q.chat} is waiting for your answer`, body: q.question, threadId: q.threadId, source: q.chat });
+    },
+    settled: (threadId) => { notices.read({ threadId, kind: 'question' }); },
+  },
   scheduleHooks: {
     changed: (jobs) => broadcast({ t: 'schedules', jobs }),
     began: (job, run) => broadcast({ t: 'schedRun', job, run }),
     ended: (job, run) => {
       broadcast({ t: 'schedDone', job, run });
-      // Reach the user even with no Ankr window open: ntfy / webhook / a desktop popup.
-      if (run.status === 'quiet') return;
-      const title = run.status === 'error' ? `Ankr: ${job.title} failed` : run.status === 'attention' ? `Ankr: ${job.title} needs you` : `Ankr: ${job.title}`;
-      void notify(cfg.notify, { title, body: run.summary || (run.status === 'error' ? 'The run failed.' : 'Finished.'), urgent: run.status !== 'ok', data: { job: job.id, run: run.runId, status: run.status } }, sessions.size > 0);
+      // Into the inbox, and beyond it (phone, webhook, a desktop popup). A run that reached out has
+      // already said its piece; a check-in only ever speaks by reaching out.
+      if (run.status === 'quiet' || agents.reachedOut(run.runId) || job.builtin === 'checkin') return;
+      const title = run.status === 'error' ? `${job.title} failed` : run.status === 'attention' ? `${job.title} needs you` : job.title;
+      notices.add({ kind: 'result', title, body: run.summary || (run.status === 'error' ? 'The run failed.' : 'Finished.'), urgent: run.status !== 'ok', threadId: job.threadId, jobId: job.id, source: job.title }, { run: run.runId, status: run.status });
     },
   },
   slots: () => engines.statuses().filter((e) => e.state === 'up').reduce((a, e) => ({ total: a.total + e.limit, busy: a.busy + e.slots.busy }), { total: 0, busy: 0 }),
@@ -148,6 +196,7 @@ function reloadConfig() {
     Object.assign(cfg.policy, next.policy);
     cfg.routing = next.routing;
     cfg.notify = next.notify;
+    cfg.proactive = { ...next.proactive, checkInMin: cfg.proactive?.checkInMin };
     cfg.hooks = next.hooks;
     cfg.thinking = next.thinking;
     scheduler.tick();
@@ -468,6 +517,8 @@ setInterval(() => {
 function session(ws: WebSocket, local = false) {
   const send = (m: ServerMsg) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(m));
   const chats = new Map<string, AbortController>();
+  /** This window's dictation clips with Whisper, by request id. */
+  const clips = new Map<string, AbortController>();
   let authed = false;
   const authTimeout = setTimeout(() => !authed && ws.close(4001, 'auth timeout'), 5000);
 
@@ -489,10 +540,17 @@ function session(ws: WebSocket, local = false) {
       authed = true;
       clearTimeout(authTimeout);
       sessions.set(send, ws);
+      presence.set(send, Date.now());
       alive.add(ws);
       send({ t: 'ready', node: nodeInfo() });
       send({ t: 'snap', snap: snapshot() });
       send({ t: 'schedules', jobs: agents.schedules.list() });
+      send({ t: 'notices', items: notices.list() });
+      return;
+    }
+    if (m.t === 'presence') { presence.set(send, m.active ? Date.now() : 0); return; }
+    if (m.t === 'noticeRead') {
+      notices.read({ ids: Array.isArray(m.ids) ? m.ids.map(String) : undefined, threadId: m.threadId ? String(m.threadId) : undefined, all: m.all === true });
       return;
     }
     if (m.t === 'chat' && typeof m.id === 'string' && !chats.has(m.id)) {
@@ -564,14 +622,25 @@ function session(ws: WebSocket, local = false) {
     } else if (m.t === 'desktop') {
       desktopOp(m, local).then(send, (e) => send({ t: 'desktop', id: m.id, ok: false, error: (e as Error).message }));
     } else if (m.t === 'transcribe') {
+      // A dictation clip, or (cancel) one the window no longer wants: dropped if it has not started.
+      const id = String(m.id);
+      if (m.cancel) { clips.get(id)?.abort(); clips.delete(id); return; }
       const audio = Buffer.from(String(m.audio ?? ''), 'base64');
-      transcribe(audio, { cfg: cfg.voice }).then((text) => send({ t: 'transcribe', id: m.id, text }), (e) => send({ t: 'transcribe', id: m.id, error: (e as Error).message }));
+      const kind: ClipKind = m.kind === 'partial' || m.kind === 'early' ? m.kind : 'final';
+      const ctl = new AbortController();
+      clips.get(id)?.abort();
+      clips.set(id, ctl);
+      whisperLine.submit(audio, { kind, owner: send, signal: ctl.signal })
+        .then((text) => send({ t: 'transcribe', id, text }), (e) => { if (!ctl.signal.aborted) send({ t: 'transcribe', id, error: (e as Error).message }); })
+        .finally(() => { if (clips.get(id) === ctl) clips.delete(id); });
     }
   }
   ws.on('close', () => {
     sessions.delete(send);
+    presence.delete(send);
     clearTimeout(authTimeout);
     chats.forEach((c) => c.abort()); // raw chats die with the UI; agent runs keep going
+    clips.forEach((c) => c.abort());
   });
 }
 
