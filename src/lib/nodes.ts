@@ -101,6 +101,8 @@ function connect(id: string, delay = 1000) {
       if (m.ev.type === 'tool' && m.ev.state !== 'running' && FILE_TOOLS.has(m.ev.name)) { filesVersion++; fileListeners.forEach((l) => l()); }
     } else if (m.t === 'speak') {
       speakHandlers.forEach((h) => h(m));
+    } else if (m.t === 'present') {
+      if (id === desktopNode()) presentHandlers.forEach((h) => h(m));
     } else if (m.t === 'tasks') {
       taskHandlers.forEach((h) => h(m.threadId, m.tasks));
     } else if (m.t === 'schedules') {
@@ -448,6 +450,11 @@ type SpeakMsg = Extract<ServerMsg, { t: 'speak' }>;
 const speakHandlers = new Set<(m: SpeakMsg) => void>();
 /** An agent's speak tool, on any node: say this or play this. */
 export function onSpeak(h: (m: SpeakMsg) => void) { speakHandlers.add(h); return () => { speakHandlers.delete(h); }; }
+
+export type PresentMsg = Extract<ServerMsg, { t: 'present' }>;
+const presentHandlers = new Set<(m: PresentMsg) => void>();
+/** The desktop node asks where the user should watch the agent's computer use (desktop.ts). */
+export function onPresent(h: (m: PresentMsg) => void) { presentHandlers.add(h); return () => { presentHandlers.delete(h); }; }
 
 /** A WAV clip (base64) to text, by the node's Whisper server. An aborted request is not waited for. */
 export function transcribeAudio(node: string | undefined, audio: string, signal?: AbortSignal, kind: 'final' | 'early' | 'partial' = 'final'): Promise<string> {

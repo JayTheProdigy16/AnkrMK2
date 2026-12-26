@@ -17,7 +17,7 @@ import { md } from '../lib/markdown';
 import { run, stop, steer, isMemoryCommand, openSubagent } from '../lib/agent';
 import { autoTitle, COMMANDS, QuestionCard, type Reply } from './ChatPane';
 import { PaneBody, openResources } from './PaneArea';
-import { appName, stageWindow, windowLabels, useBackdrop, useDesktopWindows, useWindowShot } from '../lib/desktop';
+import { answerPresent, appName, stageWindow, takeStageAsk, typedRecently, windowLabels, useBackdrop, useDesktopWindows, useStageAsk, useWindowShot } from '../lib/desktop';
 import type { DesktopWindow } from '../../server/types';
 import * as I from './Icons';
 import { InboxButton } from './Inbox';
@@ -66,19 +66,49 @@ export function AgenticWorkspace({ state }: { state: State }) {
   const { windows } = useDesktopWindows(true);
   const [frontWin, setFrontWin] = useState<string | null>(null);
   const [recentWins, setRecentWins] = useState<string[]>([]);
-  const winByKey = useMemo(() => new Map(windows.map((w) => [w.key, w])), [windows]);
+  // A window the agent just opened may not be in the last list yet: the node sent it along (and it
+  // stands in for a few seconds, until a list has it; one that closed then goes).
+  const [asked, setAsked] = useState<{ w: DesktopWindow; at: number }>();
+  const winByKey = useMemo(() => {
+    const m = new Map(windows.map((w) => [w.key, w]));
+    if (asked && !m.has(asked.w.key) && Date.now() - asked.at < 5000) m.set(asked.w.key, asked.w);
+    return m;
+  }, [windows, asked]);
   const shownWin = frontWin ? winByKey.get(frontWin) : undefined;
-  const stageWins = recentWins.map((k) => winByKey.get(k)).filter((w): w is DesktopWindow => !!w).slice(0, Math.max(0, 5 - stage.length));
+  // Windows always keep a place on the stage (two at least): computer use is the work to watch.
+  const allWins = recentWins.map((k) => winByKey.get(k)).filter((w): w is DesktopWindow => !!w);
+  const stageWins = allWins.slice(0, Math.max(2, 5 - stage.length));
+  const stageShown = stage.slice(0, Math.max(0, 5 - stageWins.length));
+  // How the window in front is to be placed: again on every ask (`n`), brought up or not, and
+  // whom to answer (the node's ask, by ref).
+  const [place, setPlace] = useState<{ n: number; activate: boolean; ref?: string }>({ n: 0, activate: false });
   // The turn's terminal can be brought in front too, full size.
   const [termFront, setTermFront] = useState(false);
   const term = stage.find((i): i is Extract<StageItem, { kind: 'terminal' }> => i.kind === 'terminal');
   const shownTerm = termFront && !front && !shownWin ? term : undefined;
-  const bringWindow = (w: DesktopWindow) => {
+  /** A window in front on the stage: the user's pick is brought up there to use (`activate`); the
+   *  agent's comes in front of everything else but is brought up only if the user isn't typing. */
+  const bringWindow = (w: DesktopWindow, how: { activate?: boolean; ref?: string } = { activate: true }) => {
     if (ws.front) d({ type: 'front', id: null });
     setTermFront(false);
     setFrontWin(w.key);
+    setPlace((p) => ({ n: p.n + 1, activate: !!how.activate, ref: how.ref }));
     setRecentWins((r) => [w.key, ...r.filter((k) => k !== w.key)].slice(0, 5));
   };
+  /** Sent back by the user: the agent's later looks don't bring it in front again this turn. */
+  const declined = useRef(new Set<string>());
+  const sendBack = () => { if (frontWin) declined.current.add(frontWin); setFrontWin(null); };
+  const turnAt = useMemo(() => [...(chat?.messages ?? [])].reverse().find((m) => m.role === 'user')?.ts ?? 0, [chat?.messages]);
+  useEffect(() => { declined.current.clear(); }, [turnAt]);
+  // The agent works in a window: it comes to the stage (server/desktop.ts asks, and waits for the answer).
+  const ask = useStageAsk();
+  useEffect(() => {
+    if (!takeStageAsk(ask)) return;
+    if (declined.current.has(ask.win.key)) { answerPresent(ask.id, false, 'the user sent this window back to the shelf; it stays there this turn'); return; }
+    setAsked({ w: ask.win, at: Date.now() });
+    bringWindow(ask.win, { activate: !typedRecently(), ref: ask.id });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ask?.n]);
   const bringTerminal = () => {
     if (ws.front) d({ type: 'front', id: null });
     setFrontWin(null);
@@ -89,12 +119,6 @@ export function AgenticWorkspace({ state }: { state: State }) {
   useEffect(() => { if (front) { setFrontWin(null); setTermFront(false); } }, [front]);
   // A new turn has a new terminal: the old one doesn't stay in front.
   useEffect(() => { if (!term) setTermFront(false); }, [term]);
-  // Coming back to Ankr (a click on the conversation) sends the window in front back to wait.
-  useEffect(() => {
-    const back = () => setFrontWin(null);
-    window.addEventListener('focus', back);
-    return () => window.removeEventListener('focus', back);
-  }, []);
   const connected = useConnected(chat?.node);
   const question = useMemo(() => {
     const ms = chat?.messages ?? [];
@@ -151,11 +175,11 @@ export function AgenticWorkspace({ state }: { state: State }) {
       </aside>
       <section className="ag-stage" aria-label="Stage">
         {front ? <Front pane={front} state={state} wsName={wsFolder(ws)} wsNode={wsNode} />
-          : shownWin ? <WindowFront key={shownWin.key} w={shownWin} onBack={() => setFrontWin(null)} />
+          : shownWin ? <WindowFront key={shownWin.key} w={shownWin} place={place} onBack={sendBack} />
           : shownTerm ? <TerminalFront item={shownTerm} wsName={wsFolder(ws)} onBack={() => setTermFront(false)} />
-          : stage.length || stageWins.length ? <Previews items={stage} wins={stageWins} chat={chat} onWindow={bringWindow} onTerminal={bringTerminal} /> : null}
+          : stageShown.length || stageWins.length ? <Previews items={stageShown} wins={stageWins} chat={chat} onWindow={(w) => bringWindow(w)} onTerminal={bringTerminal} /> : null}
       </section>
-      <Shelf state={state} chat={chat} windows={windows} frontWin={frontWin} onWindow={(w) => (frontWin === w.key ? setFrontWin(null) : bringWindow(w))} />
+      <Shelf state={state} chat={chat} windows={windows} frontWin={frontWin} onWindow={(w) => (frontWin === w.key ? sendBack() : bringWindow(w))} />
     </div>
   );
 }
@@ -385,18 +409,33 @@ function WindowPreview({ w, large, onOpen }: { w: DesktopWindow; large?: boolean
   );
 }
 
-/** A real window in front: it is moved onto the stage's frame and raised there. The frame shows
- *  through only if it could not be (no compositor support, or the window would not move). */
-function WindowFront({ w, onBack }: { w: DesktopWindow; onBack: () => void }) {
+/** A real window in front: moved onto the stage's frame, so it sits inside Ankr; brought up there
+ *  when the user picked it (or the agent opened it while the user wasn't typing). Its live picture
+ *  fills the frame too: it shows whenever the real window is behind Ankr (the user clicked back into
+ *  the conversation), and on its own when the window could not be moved (it is then not raised:
+ *  at its own size it would cover Ankr). A click on the frame brings the real one up to use. */
+function WindowFront({ w, place, onBack }: { w: DesktopWindow; place: { n: number; activate: boolean; ref?: string }; onBack: () => void }) {
   const frame = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string>();
-  useLayoutEffect(() => {
+  const url = useWindowShot(w, 1280, 700);
+  const latest = useRef(w);
+  latest.current = w;
+  const put = async (activate: boolean, ref?: string) => {
+    const el = frame.current;
+    if (!el) { if (ref) answerPresent(ref, false, 'the stage is not shown'); return; }
+    const r = await stageWindow(latest.current, el, activate);
+    setError(r.ok ? undefined : r.error);
+    if (ref) answerPresent(ref, r.ok, r.error);
+  };
+  // Placed when it comes in front and on every ask after (the agent's or the user's).
+  useLayoutEffect(() => { void put(place.activate, place.ref); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [w.key, place.n]);
+  // And again when the frame changes size (the window, Ankr's fullscreen coming), without raising it.
+  useEffect(() => {
     const el = frame.current;
     if (!el) return;
     let t: ReturnType<typeof setTimeout>;
-    const place = () => { void stageWindow(w, el).then((r) => setError(r.ok ? undefined : r.error)); };
-    place();
-    const ro = new ResizeObserver(() => { clearTimeout(t); t = setTimeout(place, 250); });
+    let first = true;
+    const ro = new ResizeObserver(() => { if (first) { first = false; return; } clearTimeout(t); t = setTimeout(() => void put(false), 250); });
     ro.observe(el);
     return () => { ro.disconnect(); clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -405,11 +444,13 @@ function WindowFront({ w, onBack }: { w: DesktopWindow; onBack: () => void }) {
     <div className="ag-front">
       <div className="ag-front-cap">
         <I.Monitor /><span>{appName(w)} · {w.title}</span>
+        <button className="ag-ghost" title="Bring the real window up here, to use it yourself" onClick={() => void put(true)}>Use it</button>
         <button className="ag-ghost" title="Send it back to the shelf" onClick={onBack}><I.Minimize /> Back</button>
       </div>
-      <div className="ag-front-body ag-window-slot" ref={frame}>
-        {error ? <div className="ag-window-note err">Couldn’t put {appName(w)} on the stage: {error}</div>
-          : <div className="ag-window-note">{appName(w)} is on the stage. Click here to come back to Ankr.</div>}
+      <div className="ag-front-body ag-window-slot" ref={frame} onClick={() => void put(true)} title={`${appName(w)}: click to use it here`}>
+        {url ? <img className="ag-window-live" src={url} alt="" draggable={false} />
+          : <div className="ag-window-note">{appName(w)} is coming onto the stage…</div>}
+        {error && <div className="ag-window-note err">{appName(w)} could not be moved onto the stage ({error}), so it stays where it is and this is its live picture. Ankr can still work in it.</div>}
       </div>
     </div>
   );

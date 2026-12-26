@@ -33,14 +33,15 @@ export const withoutImages = (s: string, said = '[screenshot]') => s.replace(MAR
  * Messages for the wire: tool results with pictures or controls are "views". The newest views keep
  * their pictures (as OpenAI image parts) and controls; older ones carry a line of text instead.
  *
- * Where "older" starts moves only every `batch` views, keeping at least `keep`: between moves each
+ * Where "older" starts moves only every `batch` views, keeping at least `keep` (2 to 7 pictures): between moves each
  * request is the previous one with the new steps appended, which is what an engine's prompt cache
  * can reuse. (Some engines can only resume from the end of the previous request: changing any
  * earlier message, as moving the line on every step did, has them read the whole conversation
- * again, seconds per step.) Pictures are also costly to keep, every request, so the line does move.
+ * again, seconds per step.) Pictures are also costly to keep, every request, so the line does move; each move has such an
+ * engine read the whole conversation again (half a minute at 180K tokens), so it moves seldom.
  * `vision` false: every picture is text. Messages without markers pass through as they are.
  */
-export function wireImages<T extends Turn | Record<string, any>>(messages: T[], vision: boolean, keep = 2, batch = 3): T[] {
+export function wireImages<T extends Turn | Record<string, any>>(messages: T[], vision: boolean, keep = 2, batch = 6): T[] {
   const isView = (m: any) => typeof m.content === 'string' && (hasImages(m.content) || m.content.includes('⟦tree⟧'));
   const views = messages.flatMap((m, i) => (isView(m) ? [i] : []));
   if (!views.length) return messages;

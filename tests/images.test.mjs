@@ -32,10 +32,10 @@ for (let i = 0; i < 22; i++) {
   const now = JSON.stringify(wireImages(conv, true));
   if (prev && !now.startsWith(prev.slice(0, -1))) moves++;
   const kept = wireImages(conv, true).filter((m) => Array.isArray(m.content)).length;
-  assert.ok(kept >= Math.min(2, i + 1) && kept <= 4, `between 2 and 4 pictures on the wire (${kept} at view ${i + 1})`);
+  assert.ok(kept >= Math.min(2, i + 1) && kept <= 7, `between 2 and 7 pictures on the wire (${kept} at view ${i + 1})`);
   prev = now;
 }
-assert.equal(moves, 6, 'over 22 views the line moved 6 times (at views 5, 8, 11, 14, 17, 20)'); checks += 2;
+assert.equal(moves, 3, 'over 22 views the line moved 3 times (at views 8, 14, 20)'); checks += 2;
 
 const text = wireImages(msgs, false);
 assert.ok(text.every((m) => typeof m.content === 'string' && !hasImages(m.content))); checks++;
@@ -44,7 +44,7 @@ assert.match(text[4].content, /takes text only/); checks++;
 const gone = wireImages([{ role: 'tool', tool_call_id: 'x', content: 'old ⟦image:zzzz⟧' }], true);
 assert.match(gone[0].content, /no longer available/); checks++;
 // An earlier view reads the same whether or not its picture is still held: the prompt cache depends on it.
-const held = [{ role: 'system', content: 'sys' }, ...[0, 1, 2, 3, 4].map(view)];
+const held = [{ role: 'system', content: 'sys' }, ...[0, 1, 2, 3, 4, 5, 6, 7].map(view)];
 const evicted = held.map((m, i) => (i === 1 ? { ...m, content: m.content.replace(/⟦image:\w+⟧/, '⟦image:gone0⟧') } : m));
 assert.equal(JSON.stringify(wireImages(evicted, true)[1]), JSON.stringify(wireImages(held, true)[1])); checks++;
 const m0 = putImage('image/png', 'X');

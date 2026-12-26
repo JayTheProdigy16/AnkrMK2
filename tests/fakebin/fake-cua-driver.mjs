@@ -8,6 +8,11 @@ const windows = [
   { window_id: 12, pid: 101, title: 'Ankr', app_name: 'ankr', bounds: { x: 0, y: 0, width: 1920, height: 1080 }, z_index: 3, is_on_screen: true },
   { window_id: 13, pid: 102, title: 'Browser', app_name: 'chromium-browser', bounds: { x: 100, y: 100, width: 1200, height: 900 }, z_index: 2, is_on_screen: true },
 ];
+// FAKE_CUA_IMPOSTOR=1: a browser started with Electron's CHROME_DESKTOP, which took Ankr's app id.
+if (process.env.FAKE_CUA_IMPOSTOR === '1') {
+  windows[1].title = '(6) Ankr';
+  windows.push({ window_id: 15, pid: 104, title: 'Feed | LinkedIn - Chromium', app_name: 'ankr', bounds: { x: 0, y: 0, width: 1920, height: 1154 }, z_index: 4, is_on_screen: true });
+}
 // FAKE_CUA_SCENE=browser: two windows of one browser (the driver cannot tell them apart, so their
 // trees come back merged) and a terminal; ids are places in the list, renumbered when one closes,
 // as on KWin.
@@ -44,7 +49,7 @@ process.stdin.on('data', (d) => {
     if (m.method === 'initialize') { out({ jsonrpc: '2.0', id: m.id, result: { serverInfo: { name: 'fake-cua', version: '0' }, capabilities: {} } }); continue; }
     if (m.method !== 'tools/call') continue;
     const { name, arguments: a } = m.params;
-    if (log) appendFileSync(log, JSON.stringify({ name, a, env: process.env.CUA_DRIVER_RS_ENABLE_WAYLAND ?? null }) + '\n');
+    if (log) appendFileSync(log, JSON.stringify({ name, a, env: process.env.CUA_DRIVER_RS_ENABLE_WAYLAND ?? null, chromeDesktop: process.env.CHROME_DESKTOP }) + '\n');
     if (process.env.FAKE_CUA_CRASH === name) process.exit(3);
     let result;
     if (name === 'list_windows') result = { content: [{ type: 'text', text: `Found ${windows.length} windows` }], structuredContent: { windows } };
@@ -65,6 +70,8 @@ process.stdin.on('data', (d) => {
     else if (name === 'set_window_frame') {
       const w = windows.find((x) => x.window_id === a.window_id);
       if (!w) result = { isError: true, content: [{ type: 'text', text: 'no such window' }] };
+      // As on Plasma Wayland: no client may move another one's window.
+      else if (process.env.FAKE_CUA_NOFRAME === '1') result = { isError: true, content: [{ type: 'text', text: "set_window_frame: this Wayland compositor exposes no protocol that permits a client to set another top-level window's geometry" }] };
       else { w.bounds = { x: a.x, y: a.y, width: a.width, height: a.height }; result = { content: [{ type: 'text', text: 'frame set' }] }; }
     } else if (name === 'bring_to_front') result = { content: [{ type: 'text', text: 'activated' }] };
     else if (name === 'health_report') result = { content: [{ type: 'text', text: process.env.FAKE_CUA_INPUT === 'ok'

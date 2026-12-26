@@ -9,9 +9,12 @@
  * `cua-driver kwin-capture on` for exact window pictures and activation.
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { writeFile, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { waitFor } from './wait.ts';
 import { createHash } from 'node:crypto';
-import type { DesktopConfig, DesktopWindow } from './types.ts';
+import type { DesktopConfig, DesktopViewConfig, DesktopWindow } from './types.ts';
 import { putImage, treeSection } from './images.ts';
 import { markPoints } from './png.ts';
 
@@ -105,6 +108,73 @@ export class McpStdio {
   close() { this.proc?.kill(); this.proc = undefined; this.ready = undefined; }
 }
 
+type Rect = { x: number; y: number; w: number; h: number };
+/** Ankr's own window: its app id, and its title (App.tsx: "Ankr", "(3) Ankr", "(1) Ankr · needs your answer"). */
+const isAnkr = (w: { app: string; title: string }) => w.app.toLowerCase() === 'ankr' && /^(\(\d+\) )?Ankr( · .*)?$/.test(w.title.trim());
+const frameOf = (r: Rect): Rect => ({ x: r.x, y: r.y, w: r.w, h: r.h });
+const round = (r: Rect): Rect => ({ x: Math.round(r.x), y: Math.round(r.y), w: Math.max(1, Math.round(r.w)), h: Math.max(1, Math.round(r.h)) });
+/** A window's frame is where it was put (within a few pixels: decorations, rounding, size steps). */
+const near = (w: Rect | undefined, r: Rect, px = 12) => !!w && Math.abs(w.x - r.x) <= px && Math.abs(w.y - r.y) <= px && Math.abs(w.w - r.w) <= px * 2 && Math.abs(w.h - r.h) <= px * 2;
+
+// ───────── KWin: moving windows on Plasma ─────────
+// Wayland gives no client a way to move another one's window (the driver's set_window_frame
+// refuses: "no protocol that permits a client to set another top-level window's geometry"). KWin
+// itself can, from a script: loaded, run and unloaded over D-Bus (gdbus, which the driver needs on
+// KDE anyway).
+
+/** Move windows with KWin scripts: on Plasma, unless ANKR_KWIN_SCRIPTS=0. */
+const useKwin = () => process.env.ANKR_KWIN_SCRIPTS !== '0' && (/KDE/i.test(process.env.XDG_CURRENT_DESKTOP ?? '') || process.env.ANKR_KWIN_SCRIPTS === '1');
+let kwinSeq = 0;
+const gdbus = (path: string, method: string, ...args: string[]) => new Promise<string>((resolve, reject) =>
+  execFile('gdbus', ['call', '--session', '--dest', 'org.kde.KWin', '--object-path', path, '--method', method, ...args], { timeout: 5000 }, (e, out) => (e ? reject(e) : resolve(String(out)))));
+
+/** Run a KWin script; resolves with an error, or undefined once KWin ran it. */
+async function runKwin(js: string): Promise<string | undefined> {
+  const name = `ankr_stage_${process.pid}_${++kwinSeq}`;
+  const file = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `${name}.js`); // where KWin (same user) can read it
+  await writeFile(file, js);
+  let loaded = false;
+  try {
+    const id = Number((await gdbus('/Scripting', 'org.kde.kwin.Scripting.loadScript', file, name)).match(/-?\d+/)?.[0] ?? -1);
+    if (!(id >= 0)) return 'KWin did not load the script';
+    loaded = true;
+    await gdbus(`/Scripting/Script${id}`, 'org.kde.kwin.Script.run');
+    return undefined;
+  } catch (e) {
+    return `KWin: ${(e as Error).message.split('\n')[0]}`;
+  } finally {
+    // KWin reads the file and runs it shortly after run() returns: unload after that.
+    setTimeout(() => { if (loaded) gdbus('/Scripting', 'org.kde.kwin.Scripting.unloadScript', name).catch(() => {}); unlink(file).catch(() => {}); }, 1500).unref();
+  }
+}
+/** The KWin script runner (replaced in tests). */
+export let kwinScript = runKwin;
+export const setKwinScript = (f: typeof runKwin) => { kwinScript = f; };
+
+/**
+ * A KWin script for one window, found by its process and title (and its frame when the app has
+ * several windows of one title): `to` puts it there (out of maximized or fullscreen first);
+ * `restore` gives it its old frame, maximized again when that frame was the maximized one.
+ */
+export function kwinPlace(win: { pid: number; title: string; at: Rect }, op: { to?: Rect; restore?: Rect; activate?: boolean }): string {
+  return `const T = ${JSON.stringify({ ...win, ...op })};
+const all = workspace.windowList().filter((w) => w.pid === T.pid && w.normalWindow);
+const near = (w) => { const g = w.frameGeometry; return Math.abs(g.x - T.at.x) <= 12 && Math.abs(g.y - T.at.y) <= 12 && Math.abs(g.width - T.at.w) <= 24 && Math.abs(g.height - T.at.h) <= 24; };
+const w = all.find((w) => w.caption === T.title && near(w)) || all.find((w) => w.caption === T.title) || all.find(near) || (all.length === 1 ? all[0] : null);
+if (w) {
+  const put = (r) => { if (w.fullScreen) w.fullScreen = false; w.setMaximize(false, false); w.frameGeometry = { x: r.x, y: r.y, width: r.w, height: r.h }; };
+  if (T.to) put(T.to);
+  if (T.restore) {
+    const a = workspace.clientArea(KWin.MaximizeArea, w);
+    const r = T.restore;
+    if (Math.abs(a.x - r.x) <= 2 && Math.abs(a.y - r.y) <= 2 && Math.abs(a.width - r.w) <= 4 && Math.abs(a.height - r.h) <= 4) w.setMaximize(true, true);
+    else put(r);
+  }
+  if (T.activate) workspace.activeWindow = w;
+}
+`;
+}
+
 /** Real windows for the stage: listed, pictured, brought forward, put on the stage and given back. */
 export class Desktop {
   private mcp: McpStdio;
@@ -115,10 +185,15 @@ export class Desktop {
   lastError = '';
 
   private cfg: DesktopConfig;
+  /** How agents see windows (node.json desktop.view). */
+  get view(): DesktopViewConfig { return this.cfg.view ?? {}; }
   constructor(cfg: DesktopConfig, driver: string) {
     this.cfg = cfg;
     const wayland = cfg.wayland ?? !!process.env.WAYLAND_DISPLAY;
-    this.mcp = new McpStdio(driver, ['mcp', '--direct', '--legacy-mcp'], { ...process.env, ...(wayland ? { CUA_DRIVER_RS_ENABLE_WAYLAND: '1' } : {}) });
+    // Not Electron's CHROME_DESKTOP (ankrd started from the app inherits it): apps the driver opens
+    // would inherit it in turn, and Chromium takes it as its app id, so its windows would claim to be Ankr's.
+    const { CHROME_DESKTOP: _, ...env } = process.env;
+    this.mcp = new McpStdio(driver, ['mcp', '--direct', '--legacy-mcp'], { ...env, ...(wayland ? { CUA_DRIVER_RS_ENABLE_WAYLAND: '1' } : {}) });
   }
 
   /** The desktop, if this node is configured to own one. */
@@ -129,7 +204,7 @@ export class Desktop {
 
   private hidden(w: { app: string; title: string }) {
     const app = w.app.toLowerCase();
-    return app === 'ankr' || (this.cfg.hideApps ?? []).some((h) => app.includes(h.toLowerCase()));
+    return isAnkr(w) || (this.cfg.hideApps ?? []).some((h) => app.includes(h.toLowerCase()));
   }
 
   /**
@@ -221,7 +296,12 @@ export class Desktop {
         key: `${w.pid}:${sids[i]}`, pid: Number(w.pid), id: sids[i], title: String(w.title ?? ''), app: String(w.app_name ?? ''),
         x: Number(w.bounds?.x ?? w.x ?? 0), y: Number(w.bounds?.y ?? w.y ?? 0), w: Number(w.bounds?.width ?? w.width ?? 0), h: Number(w.bounds?.height ?? w.height ?? 0),
         z: typeof w.z_index === 'number' ? w.z_index : null, onScreen: w.is_on_screen !== false,
-      })).filter((w) => !this.hidden(w));
+      }));
+      if (!r.error) this.own = windows.find(isAnkr);
+      // A window that took Ankr's app id without being Ankr's (a browser started with Electron's
+      // CHROME_DESKTOP): named by its title instead.
+      for (const w of windows) if (w.app.toLowerCase() === 'ankr' && !isAnkr(w)) w.app = w.title.match(/ [-–—] (Chromium|Google Chrome|Brave|Microsoft Edge|Vivaldi|Opera)$/)?.[1].toLowerCase().replace(/ /g, '-') ?? 'app';
+      windows.splice(0, windows.length, ...windows.filter((w) => !this.hidden(w)));
       windows.sort((a, b) => (b.z ?? -1) - (a.z ?? -1));
       this.list = { at: Date.now(), windows: r.error ? this.list.windows : windows };
       return this.list.windows;
@@ -258,27 +338,76 @@ export class Desktop {
     return (await this.call('bring_to_front', { pid, window_id: id })).error;
   }
 
-  /** Put a window on the stage (`rect` in desktop coordinates) and in front. Remembers where it was. */
-  async stage(pid: number, id: number, rect: { x: number; y: number; w: number; h: number }): Promise<string | undefined> {
+  /** Ankr's own window, from the last list: the stage's frame is mapped onto the screen through it. */
+  private own?: DesktopWindow;
+  /** The window last put on the stage, where, and when that finished. */
+  private onStage?: { key: string; rect: Rect; at: number; error?: string };
+
+  /** The stage's frame on the screen: `rect` in the UI's viewport (CSS px, `view` its size) mapped
+   *  through Ankr's own window, which also takes the UI's zoom into account; without `view`, `rect`
+   *  is in desktop coordinates already. */
+  private toScreen(rect: Rect, view?: { w: number; h: number }): Rect {
+    const o = this.own;
+    if (!view || !o || !(view.w > 0) || !(view.h > 0) || !(o.w > 0)) return rect;
+    const sx = o.w / view.w, sy = o.h / view.h;
+    return { x: o.x + rect.x * sx, y: o.y + rect.y * sy, w: rect.w * sx, h: rect.h * sy };
+  }
+
+  /**
+   * Put a window on the stage: moved and sized onto the stage's frame, so it sits inside Ankr where
+   * the user watches; `activate` brings it up there too (the user asked for it). Remembers where it
+   * was. A window that could not be moved is left where it is and NOT raised: raised at its own size
+   * it would cover Ankr (the stage then shows its picture instead).
+   */
+  async stage(pid: number, id: number, rect: Rect, opts: { view?: { w: number; h: number }; activate?: boolean } = {}): Promise<string | undefined> {
     const key = `${pid}:${id}`;
-    if (!this.staged.has(key)) {
-      const w = (await this.windows(0)).find((x) => x.key === key);
-      if (w) this.staged.set(key, { pid, id, x: w.x, y: w.y, w: w.w, h: w.h });
+    const list = await this.windows(0);
+    const w = list.find((x) => x.key === key);
+    if (!w) return this.stageDone(key, rect, `window ${key} is not open any more`);
+    const to = round(this.toScreen(rect, opts.view));
+    if (!this.staged.has(key)) this.staged.set(key, { pid, id, x: w.x, y: w.y, w: w.w, h: w.h });
+    let error: string | undefined;
+    if (useKwin()) {
+      error = await kwinScript(kwinPlace({ pid, title: w.title, at: frameOf(w) }, { to, activate: !!opts.activate }));
+      // Wayland applies a new frame asynchronously: wait for the list to show it.
+      if (!error && !(await waitFor(async () => near((await this.windows(0)).find((x) => x.key === key), to), { timeoutMs: 2000 })))
+        error = 'the window did not move onto the stage (it may be fullscreen or refuse resizing)';
+    } else {
+      error = (await this.call('set_window_frame', { pid, window_id: id, x: to.x, y: to.y, width: to.w, height: to.h })).error;
+      if (!error && opts.activate) error = await this.front(pid, id);
     }
-    const r = await this.call('set_window_frame', { pid, window_id: id, x: Math.round(rect.x), y: Math.round(rect.y), width: Math.max(1, Math.round(rect.w)), height: Math.max(1, Math.round(rect.h)) });
-    const front = await this.front(pid, id);
+    // Never moved (still where it was before the stage): nothing to give back for it.
+    const s = this.staged.get(key);
+    if (error && s && s.x === w.x && s.y === w.y && s.w === w.w && s.h === w.h) this.staged.delete(key);
     this.list.at = 0;
-    return r.error ?? front;
+    return this.stageDone(key, to, error);
+  }
+
+  private stageDone(key: string, rect: Rect, error?: string) {
+    this.onStage = { key, rect, at: Date.now(), error };
+    return error;
+  }
+
+  /** True when this window is on the stage now, where it was put. */
+  async isOnStage(key: string): Promise<boolean> {
+    const s = this.onStage;
+    if (!s || s.key !== key || s.error) return false;
+    return near((await this.windows(150)).find((w) => w.key === key), s.rect);
   }
 
   /** Give every staged window its old frame back (leaving Agentic Mode). */
   async restore(): Promise<string[]> {
     const errors: string[] = [];
+    const list = this.staged.size ? await this.windows(0) : [];
     for (const [key, s] of this.staged) {
-      const r = await this.call('set_window_frame', { pid: s.pid, window_id: s.id, x: s.x, y: s.y, width: s.w, height: s.h });
-      if (r.error && !/no (such )?window|not found|unknown window|not open any more/i.test(r.error)) errors.push(`${key}: ${r.error}`);
+      let error: string | undefined;
+      const w = list.find((x) => x.key === key);
+      if (useKwin()) error = w ? await kwinScript(kwinPlace({ pid: s.pid, title: w.title, at: frameOf(w) }, { restore: frameOf(s) })) : undefined;
+      else error = (await this.call('set_window_frame', { pid: s.pid, window_id: s.id, x: s.x, y: s.y, width: s.w, height: s.h })).error;
+      if (error && !/no (such )?window|not found|unknown window|not open any more/i.test(error)) errors.push(`${key}: ${error}`);
     }
     this.staged.clear();
+    this.onStage = undefined;
     this.list.at = 0;
     return errors;
   }
@@ -367,15 +496,23 @@ const parseWindow = (w: unknown) => {
 
 /** Screenshot size for the model: big enough to read a window's text and aim at its controls; each
  *  picture kept on the wire costs every request time in proportion to its size (about 0.35 s at 960,
- *  1.1 s at 1440, measured on a vision model), so not bigger. */
+ *  1.1 s at 1440, measured on a vision model), so not bigger by default (desktop.view.px). */
 const VIEW_PX = 960;
+const viewPx = (d: Desktop) => Math.max(320, Math.min(3840, Math.round(Number(d.view.px) || VIEW_PX)));
+/** The units x/y are given in (desktop.view.coords). */
+const unitsOf = (d: Desktop) => (d.view.coords === 'norm1000' ? 'norm1000' : 'pixels');
+/** How x/y are read, in a phrase for the screenshot's heading. */
+const unitsSaid = (d: Desktop, w: number, h: number) => unitsOf(d) === 'norm1000'
+  ? `x/y for act are 0–1000 across its width and down its height (not pixels: 500,500 is the centre of this ${w}x${h} picture)`
+  : 'x/y for act are pixels in it';
 
 /** Each window's latest screenshot, so x/y read off it reach exactly that point (the driver's capture_id). */
 const captures = new Map<string, { id: string; w: number; h: number }>();
-/** Windows with a current zoom picture (op zoom), whose x/y act can take with zoomed: true. */
-const zooms = new Set<string>();
-/** Pixel clicks in a row, per window, that changed nothing. */
-const misses = new Map<string, number>();
+/** Windows with a current zoom picture (op zoom), whose x/y act can take with zoomed: true: its size, for units. */
+const zooms = new Map<string, { w: number; h: number }>();
+/** Pixel clicks in a row, per window, that changed nothing, and where they went (screenshot px).
+ *  Scrolls, zooms and looks in between do not reset it: only an act that changed something does. */
+const misses = new Map<string, { n: number; at: { x: number; y: number }[] }>();
 
 /** The driver could not deliver this in the background; foreground delivery (activate, then input) can. */
 const needsForeground = (r: { text: string; error?: string }) =>
@@ -403,7 +540,7 @@ async function deliver(d: Desktop, app: string, name: string, args: Record<strin
 async function view(d: Desktop, target: { pid: number; window_id: number }, opts: { query?: string; tree?: boolean; mark?: { x: number; y: number }[] } = {}): Promise<string> {
   const tree = opts.tree !== false;
   const read = (extra: Record<string, unknown> = {}) => d.call('get_window_state', {
-    ...target, include_screenshot: true, include_accessibility_tree: tree, max_image_dimension: VIEW_PX,
+    ...target, include_screenshot: true, include_accessibility_tree: tree, max_image_dimension: viewPx(d),
     ...(tree ? { max_elements: 250 } : {}), ...(opts.query ? { query: opts.query } : {}), ...extra,
   }, 20_000);
   let r = await read();
@@ -415,6 +552,13 @@ async function view(d: Desktop, target: { pid: number; window_id: number }, opts
     const again = await waitFor(async () => { const x = await read({ timeout_ms: 3000 }); return !x.error && !empty(x.text) && x; }, { timeoutMs: 3000 });
     if (again) r = again;
   }
+  // A search that found nothing in a walk cut short (a heavy web page: the walk's 1 s ran out before
+  // it reached the control): search again with time to walk the whole tree.
+  const cut = (t: string) => /PARTIAL TREE|"truncated":\s*true|elements_complete":\s*false/i.test(t);
+  if (tree && opts.query && /(^|\n)\s*0 of \d+ elements match/.test(r.text) && cut(r.text)) {
+    const deep = await read({ timeout_ms: 8000, max_elements: 5000 });
+    if (!deep.error) r = deep;
+  }
   const s = r.structured ?? {};
   const key = `${target.pid}:${target.window_id}`;
   let img = r.images[0];
@@ -422,21 +566,39 @@ async function view(d: Desktop, target: { pid: number; window_id: number }, opts
   // Where the last pointer action landed, drawn on the picture, so a miss is plain to see.
   const marked = img && opts.mark?.length && /png/.test(img.mime) ? markPoints(img.data, opts.mark) : undefined;
   if (img && marked) img = { ...img, data: marked };
+  const sw = Number(s.screenshot_width), sh = Number(s.screenshot_height);
   zooms.delete(key);
-  if (img && s.capture_id) captures.set(key, { id: String(s.capture_id), w: Number(s.screenshot_width), h: Number(s.screenshot_height) });
+  if (img && s.capture_id) captures.set(key, { id: String(s.capture_id), w: sw, h: sh });
   const title = String(s.window_title ?? '');
-  const head = `Window ${key} "${title}" (${s.app_name ?? 'app'})${img ? `: screenshot ${s.screenshot_width}x${s.screenshot_height} px follows; x/y for act are pixels in it.${marked ? ' The red ring marks where your last pointer action landed.' : ''}` : ': no screenshot came back.'}`;
+  const head = `Window ${key} "${title}" (${s.app_name ?? 'app'})${img ? `: screenshot ${sw}x${sh} px follows; ${unitsSaid(d, sw, sh)}.${marked ? ' The red ring marks where your last pointer action landed.' : ''}` : ': no screenshot came back.'}`;
   const others = tree ? (await d.windows(250)).filter((w) => w.pid === target.pid && w.key !== key).map((w) => w.title) : [];
   const shaped = tree ? ownWindow(r.text, title, others) : { text: r.text, own: false };
   const text = shaped.text;
   // The tab list, when this tree surely holds this window's own (and all of it).
   const found = [...text.matchAll(/\] page tab "([^"]*)"/g)].map((m) => m[1]);
   const tabs = tree && !opts.query && shaped.own && found.length ? found : undefined;
+  noteSubmitOnly(r.text);
   const prev = looks.get(key);
   looks.set(key, { title, tabs: opts.query ? prev?.tabs : tabs, shot });
   const degraded = empty(text) || /"degraded":\s*true/.test(r.text) || s.degraded;
   const controls = !tree ? '' : treeSection(`\n\nControls (use element_token "<snapshot>:<row>"; prefer it over x/y):\n${capped(text, 9_000)}${degraded ? '\n(No controls came back for this window this time: use keyboard shortcuts first; for a small target, zoom on it before clicking.)' : ''}`);
   return `${head}${img ? `\n${putImage(img.mime, img.data)}` : ''}${controls}`;
+}
+
+/**
+ * Text fields whose only accessibility action is "activate" (Chromium's address bar): the driver
+ * clicks an element by its action, and activating such a field is pressing Enter in it, which opens
+ * whatever it holds or suggests. Keyed by element token, with the field's name.
+ */
+const submitOnly = new Map<string, string>();
+function noteSubmitOnly(text: string) {
+  const snap = text.match(/snapshot_id=(s[0-9a-f]+)/)?.[1];
+  if (!snap) return;
+  for (const m of text.matchAll(/\[(\d+)\] (?:entry|text|password text|combo box|search box|text field)\b "([^"]*)"[^\n]*\[actions=\[([^\]]*)\]/g)) {
+    const acts = m[3].split(',').map((x) => x.trim());
+    if (acts.includes('activate') && !acts.some((x) => /focus|click|press|doDefault/i.test(x))) submitOnly.set(`${snap}:${m[1]}`, m[2]);
+  }
+  while (submitOnly.size > 400) submitOnly.delete(submitOnly.keys().next().value!);
 }
 
 /** What each window looked like at its last view: its title, tabs (browsers) and picture. */
@@ -544,12 +706,125 @@ function actCall(a: Record<string, any>, target: { pid: number; window_id: numbe
   }
 }
 
+// ───────── units ─────────
+
+/** The act's x/y (and to_x/to_y) in pixels of the screenshot, or of the zoom picture with zoomed:
+ *  given in the model's units (desktop.view.coords). */
+function inPixels(d: Desktop, a: Record<string, any>, key: string): Record<string, any> {
+  if (unitsOf(d) !== 'norm1000') return a;
+  const pic = a.zoomed ? zooms.get(key) : captures.get(key);
+  if (!pic?.w || !pic.h) return a;
+  const out = { ...a };
+  for (const [x, y] of [['x', 'y'], ['to_x', 'to_y']] as const) {
+    if (a[x] == null || a[y] == null) continue;
+    const p = { x: (Number(a[x]) / 1000) * pic.w, y: (Number(a[y]) / 1000) * pic.h };
+    out[x] = Math.round(p.x * 10) / 10; out[y] = Math.round(p.y * 10) / 10;
+  }
+  return out;
+}
+
 // ───────── the agent's desktop tool ─────────
 
 /** The desktop this node owns, shared by the UI's stage and the agents' desktop tool. */
 let nodeDesktop: Desktop | undefined;
 export const setNodeDesktop = (d: Desktop | undefined) => { nodeDesktop = d; };
 export const hasNodeDesktop = () => !!nodeDesktop;
+
+// ───────── where the user watches ─────────
+
+type Presented = { ok: boolean; error?: string };
+type Present = { where: 'stage' | 'desktop'; window?: DesktopWindow };
+
+/**
+ * The Ankr windows on this machine and the mode each is in (they report it), so the agent's
+ * computer use is shown where the user watches: in Agentic Mode (Ankr fullscreen) the window the
+ * agent works in is put on the stage, inside Ankr, instead of coming up over it; and the agent can
+ * take the user out of fullscreen to the real desktop (op show) and back.
+ */
+export class Viewers {
+  private modes = new Map<object, 'agentic' | 'desktop'>();
+  private waiting = new Map<string, (r: Presented) => void>();
+  private seq = 0;
+  /** The agent took the user out of Agentic Mode (op show desktop): it may bring them back. */
+  poppedOut = false;
+  private send: (to: object, m: { t: 'present'; id: string } & Present) => void;
+  constructor(send: (to: object, m: { t: 'present'; id: string } & Present) => void) { this.send = send; }
+
+  mode(session: object, mode: 'agentic' | 'desktop') {
+    this.modes.set(session, mode);
+    if (mode === 'agentic') this.poppedOut = false;
+  }
+  gone(session: object) { this.modes.delete(session); }
+  /** An Ankr window is open on this machine. */
+  open() { return this.modes.size > 0; }
+  /** One of them is in Agentic Mode. */
+  agentic() { return [...this.modes.values()].includes('agentic'); }
+
+  /** Ask the windows to show this (a window on the stage: only those in Agentic Mode); the first
+   *  answer wins. Undefined when none answered in time. */
+  present(m: Present, timeoutMs = 5000): Promise<Presented | undefined> {
+    const to = [...this.modes].filter(([, mode]) => mode === 'agentic' || (m.where === 'stage' && this.poppedOut)).map(([s]) => s);
+    if (!to.length) return Promise.resolve(undefined);
+    const id = `p${++this.seq}`;
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { this.waiting.delete(id); resolve(undefined); }, timeoutMs);
+      this.waiting.set(id, (r) => { clearTimeout(t); this.waiting.delete(id); resolve(r); });
+      for (const s of to) this.send(s, { t: 'present', id, ...m });
+    });
+  }
+  presented(ref: string, r: Presented) { this.waiting.get(ref)?.(r); }
+}
+let viewers: Viewers | undefined;
+export const setViewers = (v: Viewers | undefined) => { viewers = v; };
+/** The window the agent worked in last: the one op show puts in front when it names none. */
+let lastWindow: string | undefined;
+/** Dialogs and popups an act opened: they stay at their own size, in front of their window. */
+const dialogs = new Set<string>();
+/** Browsers, whose window a URL opens in. */
+const BROWSER = /chrom|firefox|brave|edge|vivaldi|opera|browser|librewolf|zen/i;
+
+/** The window the agent works in goes on Ankr's stage while the user watches in Agentic Mode (not
+ *  again when it is there already). True when it was put there now. */
+async function toStage(d: Desktop, key: string): Promise<boolean> {
+  if (dialogs.has(key)) return false;
+  lastWindow = key;
+  if (!viewers?.agentic() || (await d.isOnStage(key))) return false;
+  const w = (await d.windows(0)).find((x) => x.key === key);
+  if (!w) return false;
+  return !!(await viewers.present({ where: 'stage', window: w }))?.ok;
+}
+
+/** Where the user is watching, in a line for the agent. */
+const watching = () => !viewers?.open() ? 'No Ankr window is open on this machine.'
+  : viewers.agentic() ? 'The user watches in Ankr\'s Agentic Mode (fullscreen): the window you work in is shown on its stage, inside Ankr.'
+  : 'The user is in Desktop Mode: they see the real windows where they are.';
+
+/** op show: put the user where they should watch, the stage inside Ankr or the real desktop. */
+async function show(d: Desktop, a: Record<string, any>): Promise<string> {
+  const target = parseWindow(a.window);
+  const key = target ? `${target.pid}:${target.window_id}` : lastWindow;
+  const w = key ? (await d.windows(0)).find((x) => x.key === key) : undefined;
+  if (target && !w) return `error: window ${key} is not open (see op windows).`;
+  const name = w ? `${w.app} — "${w.title}"` : '';
+  if (!viewers?.open()) return `${watching()} Nobody is watching through Ankr; windows stay where they are.`;
+  if (a.where === 'desktop') {
+    if (viewers.agentic()) {
+      const r = await viewers.present({ where: 'desktop', window: w }, 8000);
+      if (!r?.ok) return `error: Ankr did not leave Agentic Mode${r?.error ? `: ${r.error}` : ''}.`;
+      viewers.poppedOut = true;
+    }
+    if (w) await d.front(w.pid, w.id);
+    return `The user is out of Ankr's fullscreen, on the real desktop${w ? `, with ${name} in front` : ''}: they see the windows as they are and can take over. Windows you use are no longer put on Ankr's stage. When they no longer need the real desktop, op show where "stage" brings them back into Ankr.`;
+  }
+  if (!viewers.agentic()) {
+    if (!viewers.poppedOut) return 'The user chose Desktop Mode themselves, and Ankr does not take the screen back from them: carry on; windows stay where they are.';
+    const r = await viewers.present({ where: 'stage', window: w }, 10_000);
+    if (!r?.ok && !viewers.agentic()) return `error: Ankr did not go back to Agentic Mode${r?.error ? `: ${r.error}` : ''}.`;
+    viewers.poppedOut = false;
+  } else if (w) await toStage(d, w.key);
+  if (w) lastWindow = w.key;
+  return `The user is in Ankr's Agentic Mode (fullscreen)${w ? `, with ${name} on its stage` : ''}.`;
+}
 
 /** The `desktop` tool: status, windows, look, act, screen, open. One act per reply is enforced by the caller. */
 export async function desktopTool(a: Record<string, any>): Promise<string> {
@@ -558,8 +833,9 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
   const op = String(a.op ?? '');
   if (op === 'status') {
     const h = await d.health(0);
-    return capped(`${h.text}\n\nSummary: seeing windows ${h.ok ? 'works' : 'does not work'}; input (click, type, keys) ${h.inputOk ? 'works' : `is unavailable: ${(h.inputWhy ?? '').replace(/\.$/, '')}`}.`);
+    return capped(`${h.text}\n\nSummary: seeing windows ${h.ok ? 'works' : 'does not work'}; input (click, type, keys) ${h.inputOk ? 'works' : `is unavailable: ${(h.inputWhy ?? '').replace(/\.$/, '')}`}. ${watching()} Screenshots: ${viewPx(d)} px, x/y in ${unitsOf(d) === 'norm1000' ? '0–1000 units' : 'pixels'}.`);
   }
+  if (op === 'show') return show(d, a);
   if (op === 'windows') {
     const ws = await d.windows(0);
     if (!ws.length) return d.lastError ? `error: ${d.lastError}` : 'No windows.';
@@ -579,33 +855,65 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     if (r.error) return `error: ${r.error}`;
     // Until its window appears (apps take from a few hundred ms to several seconds).
     const fresh = (await waitFor(async () => { const f = (await d.windows(0)).filter((w) => !before.has(w.key)); return f.length > 0 && f; }, { timeoutMs: 4000 })) || [];
-    const list = (await d.windows(0)).slice(0, 8).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n');
-    return `Opened ${a.url ? a.url : a.app}. ${fresh.length ? `New window: ${fresh[0].key} ${fresh[0].app} — "${fresh[0].title}".` : 'No new window appeared yet (it may have opened in an existing one, e.g. a browser tab).'}\nWindows, front first:\n${list}`;
+    // The window it opened in goes on the stage (a URL in a browser already open: that browser,
+    // which came to the front with it), instead of over Ankr.
+    const now = await d.windows(0);
+    const into = fresh[0] ?? (a.url && BROWSER.test(now[0]?.app ?? '') ? now[0] : undefined);
+    const staged = into ? await toStage(d, into.key) : false;
+    const list = now.slice(0, 8).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n');
+    return `Opened ${a.url ? a.url : a.app}. ${fresh.length ? `New window: ${fresh[0].key} ${fresh[0].app} — "${fresh[0].title}".` : 'No new window appeared yet (it may have opened in an existing one, e.g. a browser tab).'}${staged ? ' It is on Ankr\'s stage, where the user watches.' : ''}\nWindows, front first:\n${list}`;
   }
   const target = parseWindow(a.window);
   if (!target) return 'error: `window` must be "pid:window_id" from desktop op "windows".';
   const key = `${target.pid}:${target.window_id}`;
-  if (op === 'look') return view(d, target, { query: a.query ? String(a.query) : undefined, tree: a.tree !== false });
+  if (op === 'look') {
+    // On the stage first, so the screenshot is of the window as it will be acted on.
+    await toStage(d, key);
+    return view(d, target, { query: a.query ? String(a.query) : undefined, tree: a.tree !== false });
+  }
   if (op === 'zoom') {
     if ([a.x, a.y, a.to_x, a.to_y].some((v) => v == null)) return 'error: zoom needs x, y (top left) and to_x, to_y (bottom right) of a region in the latest screenshot of the window.';
-    const region = { x1: Number(a.x), y1: Number(a.y), x2: Number(a.to_x), y2: Number(a.to_y) };
-    let z = await d.call('zoom', { ...target, ...region }, 15_000);
+    const said = { x1: Number(a.x), y1: Number(a.y), x2: Number(a.to_x), y2: Number(a.to_y) };
+    const px = inPixels(d, { ...a, zoomed: false }, key);
+    const region = { x1: Number(px.x), y1: Number(px.y), x2: Number(px.to_x), y2: Number(px.to_y) };
+    let r = await d.call('zoom', { ...target, ...region }, 15_000);
     // The zoom is cut from the window's latest screenshot in this session: take one when there is none.
-    if (/context_missing|no current snapshot/i.test(`${z.error ?? ''}${z.text}`)) { await view(d, target, { tree: false }); z = await d.call('zoom', { ...target, ...region }, 15_000); }
-    const img = z.images[0];
-    if (z.error || !img) return `error: ${z.error ?? 'no picture came back'}`;
-    zooms.add(key);
-    const sz = z.structured ?? {};
-    return `Zoom on (${region.x1},${region.y1})–(${region.x2},${region.y2}) of window ${key}'s screenshot: ${sz.width ?? '?'}x${sz.height ?? '?'} px picture follows. To click or type at something in it, act with zoomed: true and x/y pixels in THIS picture (until the next look or act). A smaller region magnifies more.\n${putImage(img.mime, img.data)}`;
+    if (/context_missing|no current snapshot/i.test(`${r.error ?? ''}${r.text}`)) { await view(d, target, { tree: false }); r = await d.call('zoom', { ...target, ...region }, 15_000); }
+    const img = r.images[0];
+    if (r.error || !img) return `error: ${r.error ?? 'no picture came back'}`;
+    // Its size, for x/y in it (from the driver, else the PNG header).
+    const head = Buffer.from(img.data.slice(0, 44), 'base64');
+    const z = { img, w: Number(r.structured?.width) || (head.length >= 24 ? head.readUInt32BE(16) : 0), h: Number(r.structured?.height) || (head.length >= 24 ? head.readUInt32BE(20) : 0) };
+    zooms.set(key, { w: z.w, h: z.h });
+    const units = unitsOf(d) === 'norm1000' ? 'x/y 0–1000 across and down THIS picture' : 'x/y pixels in THIS picture';
+    return `Zoom on (${said.x1},${said.y1})–(${said.x2},${said.y2}) of window ${key}'s screenshot: ${z.w || '?'}x${z.h || '?'} px picture follows. To click or type at something in it, act with zoomed: true and ${units} (until the next look or act). A smaller region magnifies more.\n${putImage(z.img.mime, z.img.data)}`;
   }
   if (op === 'act') {
     const h = await d.health();
     if (!h.inputOk) return `error: ${h.inputWhy ?? 'input is unavailable'}\n${INPUT_HELP}`;
+    const before = await d.windows(0);
+    if (!before.some((w) => w.key === key)) return `error: window ${key} is not open any more (closed, or it was a dialog that finished). Nothing was sent. Windows now, front first:\n${before.slice(0, 10).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n')}`;
+    // From here on x/y are pixels of the screenshot (or of the zoom picture, with zoomed).
+    a = inPixels(d, a, key);
+    // The same spot again after clicks there changed nothing: refused, it will not work a third time.
+    const pixelClick = a.action === 'click' && !a.element_token && a.x != null && !a.zoomed;
+    const missed = misses.get(key);
+    if (pixelClick && missed && missed.n >= 2 && missed.at.some((p) => Math.hypot(p.x - Number(a.x), p.y - Number(a.y)) <= 12)) {
+      return `error: Nothing was sent. Clicks at this spot have changed nothing ${missed.n} times in a row: the target is not there, or it does not react to a click (disabled, covered, or needs something else first). Do not click this spot again. Instead: look with a query for the control's name (it searches the whole tree) and click its element_token; or zoom on it and click with zoomed: true; or check the page for a reason it is disabled (a required field, a choice still to make).`;
+    }
+    const app = before.find((w) => w.key === key)?.app ?? '';
+    // A field that only submits when clicked by token: a browser's address bar is focused with
+    // ctrl+l instead (it also selects what is there, to type over); any other is clicked by pixel.
+    const field = a.element_token && (a.action === 'click' || a.action === 'type') ? submitOnly.get(String(a.element_token)) : undefined;
+    let addressBar = false;
+    if (field !== undefined) {
+      if (BROWSER.test(app) && /address|location|url|search bar/i.test(field)) {
+        addressBar = true;
+        a = a.action === 'click' ? { ...a, action: 'hotkey', keys: ['ctrl', 'l'], element_token: undefined } : { ...a, element_token: undefined, replace: false };
+      } else return `error: Nothing was sent. "${field}" cannot be clicked by element_token: its only action submits it (as Enter would). To put the cursor in it, click its pixel (x and y from the screenshot), then type without element_token.`;
+    }
     const call = actCall(a, target, key);
     if (typeof call === 'string') return call;
-    const before = await d.windows(0);
-    const app = before.find((w) => w.key === key)?.app ?? '';
-    if (!before.some((w) => w.key === key)) return `error: window ${key} is not open any more (closed, or it was a dialog that finished). Nothing was sent. Windows now, front first:\n${before.slice(0, 10).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n')}`;
     // A window that is not on screen (behind others, minimised) may ignore even its own controls
     // (Chromium does not act on a hidden window's tab buttons): bring it up first, as a person would.
     let raised = false;
@@ -620,6 +928,8 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
         if (f.error) return `error: could not focus the field to type into: ${f.error}\nNothing was typed. Click the field (by its pixel) first, then type without element_token.\n\n${await view(d, target)}`;
       }
       if (a.replace) await d.call('hotkey', { ...target, keys: ['ctrl', 'a'], delivery_mode: 'foreground' }, 15_000);
+      // The address bar: focused, with its text selected, by ctrl+l.
+      if (addressBar) { await d.call('hotkey', { ...target, keys: ['ctrl', 'l'], delivery_mode: 'foreground' }, 15_000); await sleep(150); }
     }
     let { r, fg } = await deliver(d, app, call[0], call[1], 25_000);
     let pasted = false;
@@ -664,21 +974,32 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     }
     await sleep(a.action === 'type' && !a.enter && !pasted ? 150 : 450);
     const said = r.text.split('\n').filter((l) => l.trim() && !/^Next:/.test(l)).slice(0, 2).join(' ').slice(0, 300);
-    const how = `${raised ? '(The window was hidden, so it was brought to the front first.) ' : ''}Sent ${a.action}${pasted ? ' (pasted through the clipboard: the keyboard layout has no key for some of the text; the clipboard was put back)' : fg ? ' (in the foreground: the window was brought to the front first)' : ''}. ${pasted ? '' : said}`;
+    const how = `${raised ? '(The window was hidden, so it was brought to the front first.) ' : ''}${addressBar ? '(The address bar was focused with ctrl+l: clicking it by element_token would have opened what it held.) ' : ''}Sent ${a.action}${pasted ? ' (pasted through the clipboard: the keyboard layout has no key for some of the text; the clipboard was put back)' : fg ? ' (in the foreground: the window was brought to the front first)' : ''}. ${pasted ? '' : said}`;
     // A menu, popup or dialog the action opened is a window of its own: show that instead.
     const popup = r.structured?.popup?.window_id ?? r.structured?.popup_window_id;
     const after = await d.windows(0);
     const pop = popup ? d.adopt(target.pid, Number(popup)) : 0;
     const opened = popup ? { key: `${target.pid}:${pop}`, pid: target.pid, id: pop, title: '' } : after.find((w) => !before.some((b) => b.key === w.key) && (w.pid === target.pid || (w === after[0] && /portal|dialog|polkit/i.test(w.app))));
+    if (opened) dialogs.add(opened.key);
+    if (dialogs.size > 200) dialogs.delete(dialogs.values().next().value!);
     if (opened) return `${how}\nIt opened window ${opened.key}${opened.title ? ` "${opened.title}"` : ''} (a menu, popup or dialog); it is shown below. Act on it with window "${opened.key}".\n\n${await view(d, { pid: opened.pid, window_id: opened.id })}`;
     if (!after.some((w) => w.key === key)) return `${how}\nWindow ${key} closed. Windows now, front first:\n${after.slice(0, 10).map((w) => `${w.key}  ${w.app} — "${w.title}"`).join('\n')}`;
-    const shown = await view(d, target, { mark });
+    // Not on the stage yet (acted on without a look first): it goes there now; the ring would then
+    // be in the old size's pixels, so it is left off.
+    const moved = await toStage(d, key);
+    const shown = await view(d, target, { mark: moved ? undefined : mark });
     let change = changed(was, key);
-    // Pixel clicks that change nothing: say so, and after two, stop the guessing.
+    // Pixel clicks that change nothing: say so, and after two, stop the guessing. Only an act that
+    // changed something starts the count again (scrolls and zooms in between do not).
     const pixel = a.action === 'click' && !a.element_token;
-    const n = pixel && change.startsWith('Nothing changed') ? (misses.get(key) ?? 0) + 1 : 0;
-    misses.set(key, n);
-    if (n >= 2) change += ` That is ${n} pixel clicks in a row with no effect: stop guessing pixels. Use a keyboard shortcut for this if there is one, else the control's element_token, else zoom on the target (op zoom) and click with zoomed: true.`;
+    const nothing = change.startsWith('Nothing changed');
+    const prev = misses.get(key) ?? { n: 0, at: [] };
+    if (pixel && nothing) {
+      const at = a.zoomed && mark?.[0] ? mark[0] : { x: Number(a.x), y: Number(a.y) };
+      misses.set(key, { n: prev.n + 1, at: [...prev.at, at].slice(-6) });
+    } else if (!nothing || a.element_token) misses.delete(key);
+    const n = misses.get(key)?.n ?? 0;
+    if (pixel && nothing && n >= 2) change += ` That is ${n} pixel clicks in a row with no effect: stop guessing pixels. Use a keyboard shortcut for this if there is one, else look with a query for the control's name and click its element_token, else zoom on the target and click with zoomed: true. If it is a button that should react, check whether it is disabled (a required field or choice still missing).`;
     return `${how}${change ? `\n${change}` : ''}\nThe window now (check that it did what you meant):\n\n${shown}`;
   }
   return 'error: op must be status, windows, look, zoom, act, screen or open.';

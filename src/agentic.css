@@ -256,9 +256,11 @@ span.ag-chip { cursor: default; }
 .ag-pill.win svg { color: #8db8ff; }
 
 /* The window in front sits over this frame; it shows only around it, or if the window could not move. */
-.ag-window-slot { display: grid; place-items: center; border: 1px dashed rgb(255 255 255 / 0.12); background: rgb(8 10 14 / 0.35); box-shadow: none; }
-.ag-window-note { color: var(--fg-3); font-size: 13px; padding: 20px; text-align: center; max-width: 520px; }
-.ag-window-note.err { color: var(--err); }
+.ag-window-slot { position: relative; display: grid; place-items: center; border: 1px solid var(--glass-line); background: rgb(5 6 10 / 0.85); cursor: pointer; }
+/* Its live picture, in the frame the real window is put in (so the two line up). */
+.ag-window-live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; user-select: none; }
+.ag-window-note { position: relative; color: var(--fg-3); font-size: 13px; padding: 20px; text-align: center; max-width: 520px; }
+.ag-window-note.err { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); max-width: min(640px, 90%); padding: 9px 14px; border-radius: 10px; background: rgb(10 12 16 / 0.88); color: var(--fg-2); border: 1px solid var(--glass-line); font-size: 12.5px; }
 
 /* ── The terminal: this turn's commands as scrollback ── */
 .ag-preview.p-term .ag-preview-screen { background: rgb(7 9 13 / 0.94); padding: 0; }

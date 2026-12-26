@@ -7,7 +7,7 @@ import { seed } from './lib/seed';
 import { Sidebar, chatOrder } from './components/Sidebar';
 import { TopBar, StatusBar } from './components/Chrome';
 import { PaneArea } from './components/PaneArea';
-import { initNodes, onScheduled, onTaskList, onNodeReady, fetchTaskLists, onSpeak, useNotices, markRead } from './lib/nodes';
+import { initNodes, onScheduled, onTaskList, onNodeReady, fetchTaskLists, onSpeak, onPresent, desktopNode, useNotices, markRead } from './lib/nodes';
 import { Toasts, flatten, openNotice, unreadCount } from './components/Inbox';
 import { speaker } from './lib/voice';
 import { wsFolder } from './lib/store';
@@ -15,7 +15,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { resumeRuns } from './lib/agent';
 import { loadState, saveState, flushState } from './lib/persist';
 import { AgenticWorkspace } from './components/Agentic';
-import { enterAgentic, leaveAgentic, shell } from './lib/desktop';
+import { answerPresent, askStage, enterAgentic, leaveAgentic, reportMode, shell, untilModeSettles } from './lib/desktop';
 
 export default function App() {
   const [width, setWidth] = useState(() => Number(localStorage.getItem('ankr.sidebarWidth')) || 232);
@@ -58,6 +58,8 @@ export default function App() {
   // UI is in, the shell covers the screen for Agentic Mode and gives it back as it was for Desktop.
   useEffect(() => shell()?.onMode((m) => dispatch({ type: 'mode', mode: m === 'toggle' ? undefined : m })), []);
   const shownMode = useRef<'agentic' | 'desktop'>(undefined);
+  /** The agent took the user out to the desktop: out of fullscreen altogether. */
+  const windowed = useRef(false);
   useEffect(() => {
     if (!loaded) return;
     const mode = state.mode ?? 'desktop';
@@ -65,9 +67,25 @@ export default function App() {
     const first = shownMode.current === undefined;
     shownMode.current = mode;
     if (mode === 'agentic') void enterAgentic();
-    else if (first) shell()?.setMode('desktop');
-    else void leaveAgentic();
+    else if (first) { shell()?.setMode('desktop'); reportMode('desktop'); }
+    else void leaveAgentic({ windowed: windowed.current });
+    windowed.current = false;
   }, [state.mode, loaded]);
+  // The desktop node learns the mode again when it (re)connects.
+  useEffect(() => onNodeReady((node) => { if (node === desktopNode()) reportMode(); }), []);
+  // The agent decides where the user watches its computer use: a window on the stage (Agentic
+  // Mode, coming back into it if the agent took the user out), or out on the real desktop.
+  useEffect(() => onPresent(async (m) => {
+    const agentic = stateRef.current.mode === 'agentic';
+    if (m.where === 'desktop') {
+      if (agentic) { windowed.current = true; dispatch({ type: 'mode', mode: 'desktop' }); await untilModeSettles(); }
+      answerPresent(m.id, true);
+      return;
+    }
+    if (!agentic) dispatch({ type: 'mode', mode: 'agentic' });
+    if (m.window) askStage(m.id, m.window); // the stage answers once it is placed
+    else { if (!agentic) await untilModeSettles(); answerPresent(m.id, true); }
+  }), []);
 
   // Task lists: every change on the node reaches the chat it belongs to, whichever run made it (a
   // background subagent often finishes after the run that started it); after (re)connecting, catch up.

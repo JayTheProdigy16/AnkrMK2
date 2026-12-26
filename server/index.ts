@@ -29,7 +29,7 @@ import { Agents } from './agents.ts';
 import { listWorkspace, readWorkspaceFile } from './workspace.ts';
 import { Notices, inQuiet } from './notices.ts';
 import { nodeSearch } from './websearch.ts';
-import { Desktop, setNodeDesktop } from './desktop.ts';
+import { Desktop, Viewers, setNodeDesktop, setViewers } from './desktop.ts';
 import { transcribe, whisperUp, whisperUrl, WhisperLine, type ClipKind } from './voice.ts';
 import type { ChatEvent, ChatRequest, ClientMsg, HostInfo, Policy, RunEvent, ServerMsg, Snapshot } from './types.ts';
 
@@ -256,10 +256,14 @@ function uiBuild(): string | undefined {
 /** The display this node owns, when configured (real windows for Agentic Mode). */
 const desktop = Desktop.fromConfig(cfg.desktop);
 setNodeDesktop(desktop); // the agents' desktop tool shares this session
+/** The Ankr windows on this machine and their modes: the agent's windows go on the stage of one in
+ *  Agentic Mode, and the agent can take the user out of fullscreen (desktop op show). */
+const viewers = new Viewers((to, m) => (to as (m: ServerMsg) => void)(m));
+setViewers(desktop ? viewers : undefined);
 
 /** Desktop requests from a UI: list, picture, bring forward, put on the stage, give back. Only
  *  UIs on this machine may use it unless desktop.remote is set: these are the user's own windows. */
-async function desktopOp(m: Extract<ClientMsg, { t: 'desktop' }>, local: boolean): Promise<Extract<ServerMsg, { t: 'desktop' }>> {
+async function desktopOp(m: Extract<ClientMsg, { t: 'desktop' }>, local: boolean, session: (m: ServerMsg) => void): Promise<Extract<ServerMsg, { t: 'desktop' }>> {
   const base = { t: 'desktop' as const, id: m.id };
   if (!desktop) return { ...base, ok: false, error: 'this node has no desktop configured (add "desktop": {} to node.json)' };
   if (!local && !cfg.desktop?.remote) return { ...base, ok: false, error: 'the desktop is only shown to UIs on this machine (desktop.remote in node.json)' };
@@ -274,9 +278,11 @@ async function desktopOp(m: Extract<ClientMsg, { t: 'desktop' }>, local: boolean
     case 'front': { const error = await desktop.front(pid, id); return { ...base, ok: !error, error }; }
     case 'stage': {
       if (!m.rect) return { ...base, ok: false, error: 'stage needs rect' };
-      const error = await desktop.stage(pid, id, m.rect);
+      const error = await desktop.stage(pid, id, m.rect, { view: m.view, activate: !!m.activate });
       return { ...base, ok: !error, error };
     }
+    case 'mode': viewers.mode(session, m.mode === 'agentic' ? 'agentic' : 'desktop'); return { ...base, ok: true };
+    case 'presented': viewers.presented(String(m.ref), { ok: !!m.ok, error: m.error ? String(m.error) : undefined }); return { ...base, ok: true };
     case 'restore': { const errors = await desktop.restore(); return { ...base, ok: !errors.length, ...(errors.length ? { error: errors.join('; ') } : {}) }; }
   }
   return { ...base, ok: false, error: 'unknown desktop op' };
@@ -620,7 +626,7 @@ function session(ws: WebSocket, local = false) {
       applyPolicy(m.patch);
       send({ t: 'snap', snap: snapshot() });
     } else if (m.t === 'desktop') {
-      desktopOp(m, local).then(send, (e) => send({ t: 'desktop', id: m.id, ok: false, error: (e as Error).message }));
+      desktopOp(m, local, send).then(send, (e) => send({ t: 'desktop', id: m.id, ok: false, error: (e as Error).message }));
     } else if (m.t === 'transcribe') {
       // A dictation clip, or (cancel) one the window no longer wants: dropped if it has not started.
       const id = String(m.id);
@@ -638,6 +644,7 @@ function session(ws: WebSocket, local = false) {
   ws.on('close', () => {
     sessions.delete(send);
     presence.delete(send);
+    viewers.gone(send);
     clearTimeout(authTimeout);
     chats.forEach((c) => c.abort()); // raw chats die with the UI; agent runs keep going
     clips.forEach((c) => c.abort());

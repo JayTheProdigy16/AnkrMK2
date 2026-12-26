@@ -54,7 +54,10 @@ async function ensureNode() {
   const logDir = HOME;
   fs.mkdirSync(logDir, { recursive: true });
   const log = fs.openSync(path.join(logDir, 'ankrd.log'), 'a');
-  started = spawn(node, ['dist-node/ankrd.mjs'], { cwd: ROOT, detached: true, stdio: ['ignore', log, log] });
+  // Not Electron's CHROME_DESKTOP: apps the agent opens would inherit it, and Chromium takes it as its
+  // app id (its windows would claim to be Ankr's).
+  const { CHROME_DESKTOP: _cd, ...env } = process.env;
+  started = spawn(node, ['dist-node/ankrd.mjs'], { cwd: ROOT, env, detached: true, stdio: ['ignore', log, log] });
   started.unref();
   fs.closeSync(log);
   for (let i = 0; i < 60; i++) {
@@ -83,7 +86,9 @@ let before = null;
 /** What a launch asks for: `ankr --toggle` (Super+A), `--agentic`, `--desktop`. */
 const asked = (argv) => (argv.includes('--toggle') ? 'toggle' : argv.includes('--agentic') ? 'agentic' : argv.includes('--desktop') ? 'desktop' : null);
 
-function applyMode(next) {
+/** `windowed`: leaving Agentic Mode ends fullscreen even if the window was fullscreen before (the
+ *  agent took the user out to the desktop, to see a real window). */
+function applyMode(next, { windowed = false } = {}) {
   if (!win || next === mode) return;
   if (next === 'agentic') {
     before = { shown: win.isVisible() && !win.isMinimized(), fullscreen: win.isFullScreen(), maximized: win.isMaximized(), bounds: win.isFullScreen() || win.isMaximized() ? win.getNormalBounds() : win.getBounds() };
@@ -102,11 +107,11 @@ function applyMode(next) {
       else if (b.bounds) win.setBounds(b.bounds);
       if (!b.shown) win.minimize();
     };
-    if (win.isFullScreen() && !b.fullscreen) { win.once('leave-full-screen', settle); win.setFullScreen(false); }
+    if (win.isFullScreen() && (!b.fullscreen || windowed)) { win.once('leave-full-screen', settle); win.setFullScreen(false); }
     else settle();
   }
 }
-ipcMain.on('ankr:setMode', (e, next) => { if (win && e.sender === win.webContents) applyMode(next === 'agentic' ? 'agentic' : 'desktop'); });
+ipcMain.on('ankr:setMode', (e, next, opts) => { if (win && e.sender === win.webContents) applyMode(next === 'agentic' ? 'agentic' : 'desktop', { windowed: !!opts?.windowed }); });
 // Notifications from the UI: come forward when one is clicked; flash the taskbar entry; unread on the launcher.
 ipcMain.on('ankr:focus', (e) => { if (!win || e.sender !== win.webContents) return; if (win.isMinimized()) win.restore(); win.show(); win.focus(); });
 ipcMain.on('ankr:attention', (e) => { if (win && e.sender === win.webContents && !win.isFocused()) win.flashFrame(true); });

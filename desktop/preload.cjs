@@ -10,7 +10,8 @@ contextBridge.exposeInMainWorld('ankrShell', {
     ipcRenderer.on('ankr:mode', h);
     return () => ipcRenderer.removeListener('ankr:mode', h);
   },
-  setMode(mode) { ipcRenderer.send('ankr:setMode', mode === 'agentic' ? 'agentic' : 'desktop'); },
+  // windowed: out of fullscreen even if the window was fullscreen before (the agent took the user to the desktop).
+  setMode(mode, opts) { ipcRenderer.send('ankr:setMode', mode === 'agentic' ? 'agentic' : 'desktop', { windowed: !!opts?.windowed }); },
   // Push to talk from any window (the Copilot key, through Plasma's shortcut service): down, up.
   onTalk(cb) {
     const h = (_e, state) => cb(state === 'down' ? 'down' : 'up');

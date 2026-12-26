@@ -307,8 +307,11 @@ export type ClientMsg =
   /** Scheduled jobs from the sidebar: pause, resume, run now, delete. Answered with { t: 'schedOp', id, ok, error? }. */
   | { t: 'schedOp'; id: string; op: 'pause' | 'resume' | 'run' | 'delete'; jobId: string }
   /** Agentic Mode and the node's own desktop (desktop.ts): its windows, their pictures, bringing one
-   *  forward or onto the stage (`rect` in desktop coordinates), and giving staged windows back. */
-  | { t: 'desktop'; id: string; op: 'windows' | 'shot' | 'screen' | 'front' | 'stage' | 'restore'; pid?: number; window?: number; max?: number; rect?: { x: number; y: number; w: number; h: number } }
+   *  forward or onto the stage, and giving staged windows back. For stage, `rect` is the stage's
+   *  frame in the UI's viewport (CSS px) and `view` the viewport's size, mapped onto the screen by
+   *  Ankr's own window (without `view`, `rect` is in desktop coordinates). `mode` reports the UI's
+   *  mode; `presented` answers a 'present' (ref) once the window is placed (ok) or was declined. */
+  | { t: 'desktop'; id: string; op: 'windows' | 'shot' | 'screen' | 'front' | 'stage' | 'restore' | 'mode' | 'presented'; pid?: number; window?: number; max?: number; rect?: { x: number; y: number; w: number; h: number }; view?: { w: number; h: number }; activate?: boolean; mode?: 'agentic' | 'desktop'; ref?: string; ok?: boolean; error?: string }
   /** Dictation: a WAV clip (base64) for the node's Whisper server, and what it is for (final when
    *  unset; see ClipKind). Answered with { t: 'transcribe', id, text | error }. With cancel, the
    *  clip of that id is no longer wanted (no answer comes). */
@@ -348,6 +351,9 @@ export type ServerMsg =
   | { t: 'transcribe'; id: string; text?: string; error?: string }
   /** An agent's speak tool: say this (the window's speech voices) or play this audio. */
   | { t: 'speak'; text?: string; voice?: string; audio?: { format: 'wav' | 'pcm'; data: string } }
+  /** Where the user watches the agent's computer use: Agentic Mode with `window` on its stage, or
+   *  out of fullscreen on the real desktop. Answered with a desktop 'presented' whose ref is id. */
+  | { t: 'present'; id: string; where: 'stage' | 'desktop'; window?: DesktopWindow; activate?: boolean }
   /** The inbox (newest last): on connect and whenever read state changes. */
   | { t: 'notices'; items: Notice[] }
   /** One new notice, live: windows alert (toast, popup) only for these. */
@@ -362,6 +368,15 @@ export interface DesktopConfig {
   wayland?: boolean;
   /** Windows of these apps are left off the shelf (Ankr's own window always is). */
   hideApps?: string[];
+  /** How agents see windows: measure with scripts/aim-bench.mjs. */
+  view?: DesktopViewConfig;
+}
+
+export interface DesktopViewConfig {
+  /** Long edge of a window screenshot, px (default 960). Bigger reads small controls better; each costs every request time. */
+  px?: number;
+  /** How x/y are given: "pixels" of the screenshot (default), or "norm1000": 0–1000 across its width and down its height, as many vision models were trained. */
+  coords?: 'pixels' | 'norm1000';
 }
 
 export interface DesktopWindow {
