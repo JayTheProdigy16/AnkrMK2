@@ -83,5 +83,14 @@ r = await desktopTool({ op: 'act', window: '200:21', action: 'type', element_tok
 const seq = calls().filter((c) => ['click', 'hotkey', 'type_text'].includes(c.name)).map((c) => c.name === 'hotkey' ? c.a.keys.join('+') : c.name);
 assert.deepEqual(seq, ['ctrl+l', 'type_text'], 'ctrl+l, then the text: no click, no ctrl+a'); checks++;
 
+// ── going in a circle: the same zoom (or click, or search) a third time on an unchanged window ──
+for (let i = 0; i < 2; i++) assert.match(await desktopTool({ op: 'zoom', window: '200:21', x: 100, y: 100, to_x: 400, to_y: 400 }), /^Zoom on/);
+clear();
+r = await desktopTool({ op: 'zoom', window: '200:21', x: 100, y: 100, to_x: 400, to_y: 400 });
+assert.match(r, /^error: Not run: this exact zoom already ran twice .* going in a circle/); checks++;
+assert.equal(calls().filter((c) => c.name === 'zoom').length, 0); checks++;
+assert.match(await desktopTool({ op: 'zoom', window: '200:21', x: 100, y: 500, to_x: 400, to_y: 800 }), /^Zoom on/, 'another region is fine'); checks++;
+assert.doesNotMatch(await desktopTool({ op: 'look', window: '200:21' }), /^error/, 'a plain look always runs'); checks++;
+
 console.log(`aim: ${checks} checks passed`);
 process.exit(0);

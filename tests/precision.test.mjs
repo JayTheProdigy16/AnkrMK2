@@ -49,7 +49,10 @@ assert.doesNotMatch(viaKey, /stop guessing/); checks++;
 // lands where the driver mapped it. Without a current zoom, nothing is sent.
 const z = await desktopTool({ op: 'zoom', window: '200:21', x: 100, y: 0, to_x: 200, to_y: 25 });
 assert.match(z, /400x100 px picture follows[\s\S]*zoomed: true[\s\S]*⟦image:\w+⟧/); checks++;
-assert.deepEqual(last('zoom'), { pid: 200, window_id: 21, x1: 100, y1: 0, x2: 200, y2: 25 }); checks++;
+// A region smaller than 240 px is widened around its centre: the zoom is the screen at its own
+// resolution, so a smaller one would not magnify more.
+assert.deepEqual(last('zoom'), { pid: 200, window_id: 21, x1: 30, y1: 0, x2: 270, y2: 240 }); checks++;
+assert.match(z, /the region was widened around its centre/); checks++;
 const zc = await desktopTool({ op: 'act', window: '200:21', action: 'click', x: 380, y: 50, zoomed: true });
 assert.match(zc, /^Sent click/); checks++;
 assert.deepEqual(last('click'), { pid: 200, window_id: 21, x: 380, y: 50, from_zoom: true }); checks++;

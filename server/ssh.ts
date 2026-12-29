@@ -140,16 +140,31 @@ export function sshCommand(a: Record<string, any>, signal: AbortSignal, onOutput
     p.stderr!.setEncoding('utf8').on('data', (d: string) => { out.add(d); onOutput?.(d); });
     if (stdin != null) { p.stdin!.on('error', () => {}); p.stdin!.end(stdin); }
     const kill = () => { try { p.kill('SIGKILL'); } catch { /* gone */ } };
-    const timer = setTimeout(() => { kill(); out.add(`\n[killed after ${timeout / 1000}s]`); }, timeout);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; kill(); out.add(`\n[killed after ${timeout / 1000}s]`); }, timeout);
     signal.addEventListener('abort', kill, { once: true });
-    p.on('close', (code) => {
+    let finished = false;
+    const finish = (code: number | null) => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
       signal.removeEventListener('abort', kill);
       const body = out.text();
       // 255 is ssh's own failure (connection, auth), not the remote command's.
       const hint = code === 255 ? `\n[${diagnose(body, alias, h)}]` : '';
-      done(`exit ${code ?? 'killed'}\n${body.trimEnd() || '(no output)'}${hint}`);
-    });
-    p.on('error', (e) => { clearTimeout(timer); done(`failed to start ssh: ${e.message}`); });
+      const left = timedOut ? `\n[the remote command may still be running on ${alias}: ssh without a terminal does not stop it. Bound waits with \`timeout\` or counts.]` : '';
+      done(`exit ${code ?? 'killed'}\n${body.trimEnd() || '(no output)'}${hint}${left}`);
+    };
+    p.on('close', (code) => finish(code));
+    // The shared connection (ControlPersist) runs in the background with this ssh's output pipes,
+    // and keeps them open while the remote command lives: after a timeout 'close' could wait
+    // forever, and the run with it. Half a second after ssh itself exits, the answer is what came.
+    p.on('exit', (code) => setTimeout(() => {
+      if (finished) return;
+      p.stdout?.destroy();
+      p.stderr?.destroy();
+      finish(code);
+    }, 500).unref());
+    p.on('error', (e) => { if (finished) return; finished = true; clearTimeout(timer); signal.removeEventListener('abort', kill); done(`failed to start ssh: ${e.message}`); });
   });
 }

@@ -510,6 +510,8 @@ const unitsSaid = (d: Desktop, w: number, h: number) => unitsOf(d) === 'norm1000
 const captures = new Map<string, { id: string; w: number; h: number }>();
 /** Windows with a current zoom picture (op zoom), whose x/y act can take with zoomed: true: its size, for units. */
 const zooms = new Map<string, { w: number; h: number }>();
+/** The smallest zoom region, screenshot px. */
+const ZOOM_MIN = 240;
 /** Pixel clicks in a row, per window, that changed nothing, and where they went (screenshot px).
  *  Scrolls, zooms and looks in between do not reset it: only an act that changed something does. */
 const misses = new Map<string, { n: number; at: { x: number; y: number }[] }>();
@@ -552,10 +554,11 @@ async function view(d: Desktop, target: { pid: number; window_id: number }, opts
     const again = await waitFor(async () => { const x = await read({ timeout_ms: 3000 }); return !x.error && !empty(x.text) && x; }, { timeoutMs: 3000 });
     if (again) r = again;
   }
-  // A search that found nothing in a walk cut short (a heavy web page: the walk's 1 s ran out before
-  // it reached the control): search again with time to walk the whole tree.
+  // A search in a walk cut short (a heavy web page: the walk's 1 s ran out before it reached the
+  // control, and what it did find may only be a near miss, "Address" for "Add"): search again with
+  // time to walk the whole tree.
   const cut = (t: string) => /PARTIAL TREE|"truncated":\s*true|elements_complete":\s*false/i.test(t);
-  if (tree && opts.query && /(^|\n)\s*0 of \d+ elements match/.test(r.text) && cut(r.text)) {
+  if (tree && opts.query && cut(r.text)) {
     const deep = await read({ timeout_ms: 8000, max_elements: 5000 });
     if (!deep.error) r = deep;
   }
@@ -579,6 +582,7 @@ async function view(d: Desktop, target: { pid: number; window_id: number }, opts
   const tabs = tree && !opts.query && shaped.own && found.length ? found : undefined;
   noteSubmitOnly(r.text);
   const prev = looks.get(key);
+  if (prev?.shot && shot && prev.shot !== shot) circles.delete(key);
   looks.set(key, { title, tabs: opts.query ? prev?.tabs : tabs, shot });
   const degraded = empty(text) || /"degraded":\s*true/.test(r.text) || s.degraded;
   const controls = !tree ? '' : treeSection(`\n\nControls (use element_token "<snapshot>:<row>"; prefer it over x/y):\n${capped(text, 9_000)}${degraded ? '\n(No controls came back for this window this time: use keyboard shortcuts first; for a small target, zoom on it before clicking.)' : ''}`);
@@ -600,6 +604,9 @@ function noteSubmitOnly(text: string) {
   }
   while (submitOnly.size > 400) submitOnly.delete(submitOnly.keys().next().value!);
 }
+
+/** The calls on each window since it last looked different: the same one a third time is a circle. */
+const circles = new Map<string, string[]>();
 
 /** What each window looked like at its last view: its title, tabs (browsers) and picture. */
 const looks = new Map<string, { title: string; tabs?: string[]; shot?: string }>();
@@ -866,6 +873,16 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
   const target = parseWindow(a.window);
   if (!target) return 'error: `window` must be "pid:window_id" from desktop op "windows".';
   const key = `${target.pid}:${target.window_id}`;
+  // Going in a circle (zoom, look, click the same spots over and over): the same call a third time
+  // on a window that has not changed since is refused, so the agent does something else.
+  // (A plain look, the way out of a circle, is never refused.)
+  if (op === 'zoom' || op === 'act' || (op === 'look' && a.query)) {
+    const sig = JSON.stringify([op, ...['query', 'action', 'x', 'y', 'to_x', 'to_y', 'element_token', 'text', 'keys', 'key', 'zoomed', 'direction'].map((k) => a[k] ?? null)]);
+    const seen = circles.get(key) ?? [];
+    if (seen.filter((x) => x === sig).length >= 2) return `error: Not run: this exact ${op} already ran twice on window ${key} since it last changed, so it cannot show or do anything new: you are going in a circle. Do something different: reach the control by keyboard (Tab to it, then Return or space), look with a query for its full name, scroll it into view, or stop and tell the user what is in the way.`;
+    circles.set(key, [...seen, sig].slice(-30));
+    if (circles.size > 200) circles.delete(circles.keys().next().value!);
+  }
   if (op === 'look') {
     // On the stage first, so the screenshot is of the window as it will be acted on.
     await toStage(d, key);
@@ -875,7 +892,18 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     if ([a.x, a.y, a.to_x, a.to_y].some((v) => v == null)) return 'error: zoom needs x, y (top left) and to_x, to_y (bottom right) of a region in the latest screenshot of the window.';
     const said = { x1: Number(a.x), y1: Number(a.y), x2: Number(a.to_x), y2: Number(a.to_y) };
     const px = inPixels(d, { ...a, zoomed: false }, key);
-    const region = { x1: Number(px.x), y1: Number(px.y), x2: Number(px.to_x), y2: Number(px.to_y) };
+    // The zoom shows the screen at its own resolution (on a HiDPI screen about 1.5× a 1600 px
+    // screenshot), so a region smaller than this would not magnify more, only show less around it.
+    const cap = captures.get(key);
+    const widen = (lo: number, hi: number, max: number) => {
+      const half = Math.max(hi - lo, Math.min(ZOOM_MIN, max)) / 2, c = (lo + hi) / 2;
+      const a1 = Math.max(0, Math.min(c - half, max - 2 * half));
+      return [a1, Math.min(max, a1 + 2 * half)];
+    };
+    const [x1, x2] = cap ? widen(Number(px.x), Number(px.to_x), cap.w) : [Number(px.x), Number(px.to_x)];
+    const [y1, y2] = cap ? widen(Number(px.y), Number(px.to_y), cap.h) : [Number(px.y), Number(px.to_y)];
+    const widened = cap && (x2 - x1 > Number(px.to_x) - Number(px.x) + 1 || y2 - y1 > Number(px.to_y) - Number(px.y) + 1);
+    const region = { x1, y1, x2, y2 };
     let r = await d.call('zoom', { ...target, ...region }, 15_000);
     // The zoom is cut from the window's latest screenshot in this session: take one when there is none.
     if (/context_missing|no current snapshot/i.test(`${r.error ?? ''}${r.text}`)) { await view(d, target, { tree: false }); r = await d.call('zoom', { ...target, ...region }, 15_000); }
@@ -886,7 +914,7 @@ export async function desktopTool(a: Record<string, any>): Promise<string> {
     const z = { img, w: Number(r.structured?.width) || (head.length >= 24 ? head.readUInt32BE(16) : 0), h: Number(r.structured?.height) || (head.length >= 24 ? head.readUInt32BE(20) : 0) };
     zooms.set(key, { w: z.w, h: z.h });
     const units = unitsOf(d) === 'norm1000' ? 'x/y 0–1000 across and down THIS picture' : 'x/y pixels in THIS picture';
-    return `Zoom on (${said.x1},${said.y1})–(${said.x2},${said.y2}) of window ${key}'s screenshot: ${z.w || '?'}x${z.h || '?'} px picture follows. To click or type at something in it, act with zoomed: true and ${units} (until the next look or act). A smaller region magnifies more.\n${putImage(z.img.mime, z.img.data)}`;
+    return `Zoom on (${said.x1},${said.y1})–(${said.x2},${said.y2}) of window ${key}'s screenshot: ${z.w || '?'}x${z.h || '?'} px picture follows. To click or type at something in it, act with zoomed: true and ${units} (until the next look or act). It shows the screen at its own resolution${z.w && x2 > x1 ? `, ${(z.w / (x2 - x1)).toFixed(1)}× this screenshot` : ''}${widened ? `; the region was widened around its centre, as a smaller one would not magnify more` : ''}.\n${putImage(z.img.mime, z.img.data)}`;
   }
   if (op === 'act') {
     const h = await d.health();
