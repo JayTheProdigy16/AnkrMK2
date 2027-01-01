@@ -115,7 +115,7 @@ const askWhisper = () => { whisperAsked = Date.now(); void checkWhisper(); };
 askWhisper();
 setInterval(() => { if (Date.now() - whisperAsked >= (whisper ? 300_000 : 20_000)) askWhisper(); }, 5_000).unref();
 // Dictation's clips, one at a time, the ones the windows dropped left out (WhisperLine).
-const whisperLine = new WhisperLine((audio, signal) => transcribe(audio, { cfg: cfg.voice, signal }).then(
+const whisperLine = new WhisperLine((audio, signal, kind) => transcribe(audio, { cfg: cfg.voice, signal, kind }).then(
   (text) => { if (!whisper) askWhisper(); return text; },
   (e) => { if (/^no Whisper server/.test((e as Error)?.message ?? '')) askWhisper(); throw e; }));
 
@@ -199,8 +199,11 @@ function reloadConfig() {
     cfg.proactive = { ...next.proactive, checkInMin: cfg.proactive?.checkInMin };
     cfg.hooks = next.hooks;
     cfg.thinking = next.thinking;
+    // Voice in place: dictation and the transcribe tool hold this object (a prompt or language
+    // edited is used from the next clip). Only when it was there at start, else on restart.
+    if (cfg.voice) { for (const k of Object.keys(cfg.voice)) delete cfg.voice[k as keyof typeof cfg.voice]; Object.assign(cfg.voice, next.voice); }
     scheduler.tick();
-    console.log(`[ankrd] ${CONFIG_PATH} changed${changed ? `: engines ${changed}` : ''}; engines, policy, routing, thinking, hooks and notifications applied (other settings apply on restart)`);
+    console.log(`[ankrd] ${CONFIG_PATH} changed${changed ? `: engines ${changed}` : ''}; engines, policy, routing, thinking, hooks, voice and notifications applied (other settings apply on restart)`);
   } catch (e) {
     console.error(`[ankrd] ${CONFIG_PATH} changed but could not be read: ${(e as Error).message}`);
   }

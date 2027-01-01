@@ -17,9 +17,27 @@
 export interface VoiceConfig {
   /** whisper-server's address. Default $WHISPER_URL, else http://127.0.0.1:8178. */
   whisperUrl?: string;
-  /** Language code for Whisper ("en", "de", …) or "auto" (default). */
+  /**
+   * Language code for Whisper ("en", "de", …) or "auto" (detect it on every clip). Unset, none is
+   * sent and the server's own `-l` applies (whisper-server's default is "en"): sending "auto" would
+   * override a server locked to one language, and detection on short clips often picks a wrong one.
+   */
   language?: string;
+  /**
+   * Words Whisper should expect (its initial prompt): names and terms it would otherwise spell as
+   * common words. Default DEFAULT_PROMPT; "" sends none. Add your own machines and projects here.
+   */
+  prompt?: string;
+  /**
+   * Beam width for the clips whose text is kept (finals, and early starts that become them); live
+   * previews stay greedy so they keep pace. Default 5; 1 is greedy for all.
+   */
+  beamSize?: number;
 }
+
+/** What Whisper is told to expect by default: Ankr's own words, spelled as they should be. */
+export const DEFAULT_PROMPT = 'Ankr, AnkrMK2, Whisper, whisper.cpp, push-to-talk, NixOS, NetBird, Gitea, GitHub, FTL, Plasma, KWin, Claude, Codex, npm, TypeScript, SSH.';
+export const DEFAULT_BEAM = 5;
 
 export const WHISPER_TIMEOUT_MS = 30_000;
 /** Largest clip accepted for transcription (30 s of 16 kHz PCM16 is about 1 MB). */
@@ -45,20 +63,75 @@ export function wav(pcm: Buffer, rate = 16_000): Buffer {
   return Buffer.concat([h, pcm]);
 }
 
+/**
+ * A canonical mono PCM16 WAV (the 44-byte header dictation and wav() write) with its leading and
+ * trailing silence cut down to `padMs`, so Whisper hears less nothing: fewer words invented in the
+ * quiet, and less audio to decode. Silence is judged against the clip itself (its quiet end), not
+ * a fixed level, so a quiet microphone keeps its soft syllables; the padding keeps the breath and
+ * consonants around the words. Anything else (other formats, no clear quiet, all quiet) is
+ * returned as it is.
+ */
+export function trimSilence(audio: Buffer, padMs = 300): Buffer {
+  if (audio.length < 44 || audio.toString('latin1', 0, 4) !== 'RIFF' || audio.toString('latin1', 8, 16) !== 'WAVEfmt ' || audio.toString('latin1', 36, 40) !== 'data') return audio;
+  if (audio.readUInt16LE(20) !== 1 || audio.readUInt16LE(22) !== 1 || audio.readUInt16LE(34) !== 16) return audio;
+  const rate = audio.readUInt32LE(24);
+  const bytes = Math.min(audio.readUInt32LE(40), audio.length - 44) & ~1;
+  const block = Math.max(1, Math.round(rate / 50)); // 20 ms
+  const n = Math.floor(bytes / 2 / block);
+  if (n < 10) return audio;
+  const rms = new Float64Array(n);
+  for (let b = 0; b < n; b++) {
+    let p = 0;
+    for (let i = 0; i < block; i++) { const v = audio.readInt16LE(44 + (b * block + i) * 2); p += v * v; }
+    rms[b] = Math.sqrt(p / block);
+  }
+  const sorted = Float64Array.from(rms).sort();
+  const noise = sorted[Math.floor(n * 0.1)], peak = sorted[n - 1];
+  // Speech: well over the clip's own quiet (about 8 dB), capped under its loudest part.
+  const level = Math.min(Math.max(noise * 2.5, 60), peak * 0.25);
+  if (peak < 60 || !(level > noise)) return audio;
+  let first = 0, last = n - 1;
+  while (first < n && rms[first] <= level) first++;
+  while (last > first && rms[last] <= level) last--;
+  if (first >= n) return audio;
+  const pad = Math.round(padMs / 20);
+  const from = Math.max(0, first - pad), to = Math.min(n, last + 1 + pad);
+  if (from === 0 && to === n) return audio;
+  const start = 44 + from * block * 2, end = to === n ? 44 + bytes : 44 + to * block * 2;
+  return wav(audio.subarray(start, end), rate);
+}
+
 /** What Whisper writes for silence or noise rather than words. */
 const NOTHING = /^(?:\[.*\]|\(.*\)|♪.*|you|thank you\.?|thanks for watching!?|\.+)$/i;
 
-/** Transcribe a clip (WAV, or any format the server's build reads). Resolves to '' when nothing was said. */
-export async function transcribe(audio: Buffer, opts: { cfg?: VoiceConfig; signal?: AbortSignal; name?: string } = {}): Promise<string> {
+/** Whisper reading its prompt back over silence (a known failure with an initial prompt): three or more of its words, nothing else. */
+function echoesPrompt(text: string, prompt: string) {
+  const norm = (t: string) => ` ${t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+  const t = norm(text);
+  return !!prompt && t.trim().split(' ').length >= 3 && norm(prompt).includes(t);
+}
+
+/**
+ * Transcribe a clip (WAV, or any format the server's build reads). Resolves to '' when nothing was
+ * said. `kind` (default final): a live preview (partial) is decoded greedily, for speed; a clip
+ * whose text is kept (final, or an early start, which becomes the final when the pause ends the
+ * clip) with beam search. All of them get the prompt, so a preview spells names as the final will.
+ */
+export async function transcribe(audio: Buffer, opts: { cfg?: VoiceConfig; signal?: AbortSignal; name?: string; kind?: ClipKind } = {}): Promise<string> {
   if (!audio.length) return '';
   if (audio.length > MAX_AUDIO_BYTES) throw new Error(`the clip is too long (${Math.round(audio.length / 1e6)} MB): at most ${MAX_AUDIO_BYTES >> 20} MB`);
+  audio = trimSilence(audio);
   const url = whisperUrl(opts.cfg);
   const form = new FormData();
   form.append('file', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), opts.name ?? 'speech.wav');
   form.append('response_format', 'json');
   form.append('temperature', '0');
-  form.append('language', opts.cfg?.language || 'auto');
+  if (opts.cfg?.language) form.append('language', opts.cfg.language);
   form.append('translate', 'false');
+  const prompt = (opts.cfg?.prompt ?? DEFAULT_PROMPT).trim();
+  if (prompt) form.append('prompt', prompt);
+  const beam = Math.max(1, Math.min(8, Math.round(opts.cfg?.beamSize ?? DEFAULT_BEAM)));
+  if (opts.kind !== 'partial' && beam > 1) { form.append('beam_size', String(beam)); form.append('best_of', String(beam)); }
   const signal = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(WHISPER_TIMEOUT_MS)]) : AbortSignal.timeout(WHISPER_TIMEOUT_MS);
   const timedOut = (e: unknown) => (e as Error)?.name === 'TimeoutError' && !opts.signal?.aborted;
   let r: Response;
@@ -78,7 +151,7 @@ export async function transcribe(audio: Buffer, opts: { cfg?: VoiceConfig; signa
   if (typeof data?.error === 'string') throw new Error(`Whisper: ${data.error}`);
   if (typeof data?.text !== 'string') throw new Error('Whisper sent no transcript');
   const text = data.text.replace(/\s+/g, ' ').trim();
-  return NOTHING.test(text) ? '' : text;
+  return NOTHING.test(text) || echoesPrompt(text, prompt) ? '' : text;
 }
 
 /**
@@ -99,9 +172,9 @@ interface Job { audio: Buffer; kind: ClipKind; owner: unknown; controller: Abort
 export class WhisperLine {
   private waiting: Job[] = [];
   private running = 0;
-  private run: (audio: Buffer, signal: AbortSignal) => Promise<string>;
+  private run: (audio: Buffer, signal: AbortSignal, kind: ClipKind) => Promise<string>;
   private concurrency: number;
-  constructor(run: (audio: Buffer, signal: AbortSignal) => Promise<string>, concurrency = 1) { this.run = run; this.concurrency = concurrency; }
+  constructor(run: (audio: Buffer, signal: AbortSignal, kind: ClipKind) => Promise<string>, concurrency = 1) { this.run = run; this.concurrency = concurrency; }
 
   /** Clips waiting (not yet with Whisper). */
   get length() { return this.waiting.length; }
@@ -130,7 +203,7 @@ export class WhisperLine {
       const i = this.waiting.findIndex((j) => j.kind !== 'partial');
       const [job] = this.waiting.splice(i >= 0 ? i : 0, 1);
       this.running++;
-      this.run(job.audio, job.controller.signal).then(job.resolve, job.reject).finally(() => { this.running--; this.next(); });
+      this.run(job.audio, job.controller.signal, job.kind).then(job.resolve, job.reject).finally(() => { this.running--; this.next(); });
     }
   }
 }

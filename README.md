@@ -282,7 +282,9 @@ In the desktop app (`desktop/ankr`), Agentic Mode is the computer's own mode. De
    On another machine of yours, point `voice.whisperUrl` in `node.json` (or `WHISPER_URL`) at it.
 3. In Ankr, click the mic in a chat composer and talk. The live preview appears above the composer;
    the finished words land in the composer for you to edit — nothing is sent by itself.
-4. Optional: set `voice.language` (e.g. `"en"`) to skip slow, sometimes wrong auto-detection.
+4. Optional: set `voice.language` (e.g. `"en"`, or `"auto"` to detect it per clip). Unset, the
+   server's own `-l` applies (whisper-server's default is English). Set `voice.prompt` to the names
+   and terms you dictate (your machines, projects, tools): Whisper spells them as written there.
    Push-to-talk is **Ctrl+Shift+Space** in a focused chat, plus a global Copilot-key shortcut on
    KDE Plasma only.
 
@@ -302,7 +304,13 @@ Details:
   audio goes from the browser to the node and from the node to Whisper, nowhere else. Each request
   has 30 seconds.
 - **How it listens.** Speech is told from silence against a noise floor learned from the last
-  second. A short pause sends the clip at once, and clips of one sentence are joined. Whisper also
+  second (relative to it, so a quiet microphone still registers; the browser's gain control evens
+  out the level). The 600 ms before speech is kept, so the first syllable is not cut. A pause of
+  440 ms sends the clip at once (shorter gaps inside a phrase do not split it), and clips of one
+  sentence are joined. The node trims the clip's leading and trailing silence before Whisper hears
+  it (fewer words invented in the quiet) and sends `voice.prompt` with it (default: Ankr's own
+  terms; `""` for none). Clips whose text is kept are decoded with beam search (`voice.beamSize`,
+  default 5; 1 is greedy); live previews stay greedy to keep pace. Whisper also
   starts early: on a short pause, and every 300 ms of speech for the live preview. So the text is
   there soon after you stop. The node sends Whisper one clip at a time: a preview or early start
   the window no longer wants is dropped before it reaches Whisper, and a finished clip goes ahead
@@ -724,7 +732,7 @@ keys apply when the node restarts. `ANKR_HOST`, `ANKR_PORT` and `ANKR_TOKEN` ove
 | `triggers` | generated | `token` for `POST /api/trigger`. |
 | `ssh` | none | `hosts`: alias → `"user@host:port"` or `{ host, user, port, identityFile, note }`. See [SSH](#ssh). |
 | `workers` | offered when signed in | `claude` and `codex`: `enabled`, `bin`, `model`, `maxTurns`, `timeoutMin` (60), `maxConcurrent` (3), `args`. |
-| `voice` | Whisper at `http://127.0.0.1:8178` | `whisperUrl` (`$WHISPER_URL` wins; another machine's address works), `language` (`auto`; set it, e.g. `"en"`). See [Voice](#voice-dictation-and-spoken-replies). |
+| `voice` | Whisper at `http://127.0.0.1:8178` | `whisperUrl` (`$WHISPER_URL` wins; another machine's address works), `language` (unset: the Whisper server's own `-l`; e.g. `"en"`, or `"auto"`), `prompt` (names and terms Whisper should expect; default Ankr's own, `""` for none), `beamSize` (beam search for kept clips, default 5; 1 is greedy). See [Voice](#voice-dictation-and-spoken-replies). |
 | `desktop` | off | Turns on real windows and the desktop tool: `driver` (path to `cua-driver`; else `$ANKR_CUA_DRIVER` or PATH), `wayland` (true under Wayland), `hideApps` (apps left off the shelf), `remote` (`false`: only UIs on this machine see the desktop) and `view` (`px`: screenshot size, default 960; `coords`: x/y as `"pixels"`, the default, or `"norm1000"`, 0–1000 across and down; measure them with `node scripts/aim-bench.mjs`). |
 
 ## Keys

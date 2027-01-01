@@ -33,13 +33,57 @@ assert.equal(clip.toString('latin1', 0, 4), 'RIFF'); assert.equal(clip.readUInt3
 assert.equal(await V.transcribe(clip, { cfg }), 'Hello there.'); checks++;
 const f = forms.at(-1);
 assert.equal(f.url, '/inference'); assert.match(f.type, /^multipart\/form-data/); checks++;
-for (const [k, v] of [['response_format', 'json'], ['temperature', '0'], ['language', 'auto'], ['translate', 'false']]) assert.match(f.body, new RegExp(`name="${k}"\\r\\n\\r\\n${v}\\r\\n`));
+const field = (body, k) => body.match(new RegExp(`name="${k}"\\r\\n\\r\\n([^\\r]*)\\r\\n`))?.[1];
+for (const [k, v] of [['response_format', 'json'], ['temperature', '0'], ['translate', 'false']]) assert.equal(field(f.body, k), v, k);
 assert.match(f.body, /name="file"; filename="speech.wav"\r\nContent-Type: audio\/wav\r\n\r\nRIFF/); checks++;
+// No language configured: none sent, so the server's own -l holds (sending "auto" overrode a server
+// locked to English, and detection on short clips picks wrong ones). A configured one is sent.
+assert.equal(field(f.body, 'language'), undefined); checks++;
+await V.transcribe(clip, { cfg: { ...cfg, language: 'de' } });
+assert.equal(field(forms.at(-1).body, 'language'), 'de'); checks++;
+// The prompt (Whisper's expected words) goes with every kind of clip; beam search only with the
+// clips whose text is kept (finals, early starts), never live previews.
+assert.equal(field(f.body, 'prompt'), V.DEFAULT_PROMPT); assert.match(V.DEFAULT_PROMPT, /AnkrMK2/);
+assert.equal(field(f.body, 'beam_size'), '5'); assert.equal(field(f.body, 'best_of'), '5'); checks++;
+await V.transcribe(clip, { cfg, kind: 'early' });
+assert.equal(field(forms.at(-1).body, 'beam_size'), '5', 'an early start may become the final');
+await V.transcribe(clip, { cfg, kind: 'partial' });
+assert.equal(field(forms.at(-1).body, 'beam_size'), undefined, 'a preview is greedy'); assert.equal(field(forms.at(-1).body, 'best_of'), undefined);
+assert.equal(field(forms.at(-1).body, 'prompt'), V.DEFAULT_PROMPT); checks++;
+await V.transcribe(clip, { cfg: { ...cfg, prompt: 'Kepler, Zed.', beamSize: 3 } });
+assert.equal(field(forms.at(-1).body, 'prompt'), 'Kepler, Zed.'); assert.equal(field(forms.at(-1).body, 'beam_size'), '3');
+await V.transcribe(clip, { cfg: { ...cfg, prompt: '', beamSize: 1 } });
+assert.equal(field(forms.at(-1).body, 'prompt'), undefined, '"" sends none'); assert.equal(field(forms.at(-1).body, 'beam_size'), undefined, '1 is greedy'); checks++;
+// Whisper reading the prompt back over silence is nothing said; a prompt word said alone is kept.
+answer = { text: ' Ankr, AnkrMK2, Whisper.' }; assert.equal(await V.transcribe(clip, { cfg }), '');
+answer = { text: 'NixOS' }; assert.equal(await V.transcribe(clip, { cfg }), 'NixOS');
+answer = { text: ' Hello there. ' }; checks++;
+{
+  // Silence trimmed before Whisper: 1 s of near-silence, 0.5 s of speech, 1 s of near-silence comes
+  // down to the speech with 300 ms either side; a soft onset well under dictation's own threshold
+  // (but over the clip's quiet) is kept; all-quiet or all-speech clips and other formats pass as they are.
+  const S16 = (ms, amp) => { const b = Buffer.alloc(ms * 32); for (let i = 0; i < ms * 16; i++) b.writeInt16LE(i % 2 ? amp : -amp, i * 2); return b; };
+  const quietMs = (w) => (w.length - 44) / 32;
+  const t = V.trimSilence(V.wav(Buffer.concat([S16(1000, 20), S16(500, 3000), S16(1000, 20)])));
+  assert.equal(quietMs(t), 300 + 500 + 300); assert.equal(t.readInt16LE(44 + 300 * 32 + 2), 3000); checks++;
+  const soft = V.trimSilence(V.wav(Buffer.concat([S16(1000, 15), S16(100, 120), S16(500, 3000), S16(600, 15)])));
+  assert.equal(quietMs(soft), 300 + 100 + 500 + 300, 'the soft onset stays'); checks++;
+  const still = V.wav(Buffer.concat([S16(300, 3000), S16(200, 2800)]));
+  assert.equal(V.trimSilence(still), still, 'all speech: as it is');
+  assert.equal(V.trimSilence(clip), clip, 'all silence: as it is');
+  const mp3 = Buffer.from('ID3 not a wav at all, just bytes');
+  assert.equal(V.trimSilence(mp3), mp3); checks++;
+  // transcribe() sends the trimmed clip.
+  await V.transcribe(V.wav(Buffer.concat([S16(1000, 20), S16(500, 3000), S16(1000, 20)])), { cfg });
+  const sent = Buffer.from(forms.at(-1).body.split('Content-Type: audio/wav\r\n\r\n')[1], 'latin1');
+  assert.equal(sent.readUInt32LE(40), 1100 * 32); checks++;
+}
 // Whisper's words for silence are nothing said.
 for (const t of ['[BLANK_AUDIO]', ' you', 'Thank you.', '(music)', '♪♪']) { answer = { text: t }; assert.equal(await V.transcribe(clip, { cfg }), '', t); }
 checks++;
+const sentBefore = forms.length;
 assert.equal(await V.transcribe(Buffer.alloc(0), { cfg }), '', 'an empty clip is not sent');
-assert.equal(forms.length, 6); checks++;
+assert.equal(forms.length, sentBefore); checks++;
 // Failures say what to do.
 status = 500; answer = { error: 'model not loaded' };
 await assert.rejects(V.transcribe(clip, { cfg }), /HTTP 500/); checks++;
@@ -55,8 +99,9 @@ assert.equal(await V.whisperUp(cfg), true); assert.equal(await V.whisperUp({ whi
   // finals and early starts go before previews; a preview is replaced by its owner's next one.
   const ran = [];
   const gates = [];
-  const line = new V.WhisperLine((audio, signal) => {
-    ran.push(audio.toString());
+  const kinds = [];
+  const line = new V.WhisperLine((audio, signal, kind) => {
+    ran.push(audio.toString()); kinds.push(kind);
     return new Promise((resolve, reject) => { gates.push(() => resolve(audio.toString().toUpperCase())); signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError'))); });
   });
   const a = line.submit(Buffer.from('a'), { kind: 'partial', owner: 1 });
@@ -78,6 +123,7 @@ assert.equal(await V.whisperUp(cfg), true); assert.equal(await V.whisperUp({ whi
   await waitFor(() => ran.length === 3); gates.shift()(); assert.equal(await p2, 'P2');
   await waitFor(() => ran.length === 4); gates.shift()(); assert.equal(await other, 'Q');
   assert.deepEqual(ran, ['a', 'f', 'p2', 'q'], 'b and p1 never ran');
+  assert.deepEqual(kinds, ['partial', 'final', 'partial', 'partial'], 'each clip reaches Whisper with its kind');
   const gone = new AbortController(); gone.abort();
   await assert.rejects(line.submit(Buffer.from('z'), { signal: gone.signal }), { name: 'AbortError' });
   checks++;
@@ -101,11 +147,11 @@ const recognize = async (wav, signal) => {
 {
   const finals = [], partials = [];
   const sp = new UI.Speech(recognize, { final: (t) => finals.push(t), partial: (sure, guess) => partials.push({ sure, guess }) });
-  for (let i = 0; i < 20; i++) sp.push(quiet());
+  for (let i = 0; i < 30; i++) sp.push(quiet());
   assert.equal(clips.length, 0, 'silence is not sent'); checks++;
   for (let i = 0; i < 40; i++) sp.push(loud());
   await new Promise((r) => setTimeout(r, 30)); // real audio takes 800 ms; the partial comes back meanwhile
-  for (let i = 0; i < 20; i++) sp.push(quiet());
+  for (let i = 0; i < 30; i++) sp.push(quiet());
   await waitFor(() => finals.length);
   assert.equal(finals.length, 1); assert.match(finals[0], /^words\d+$/); checks++;
   assert.ok(partials.some((p) => /^words\d+$/.test(p.guess) && p.sure === ''), 'a partial transcript while speaking, as a guess'); checks++;
@@ -114,9 +160,9 @@ const recognize = async (wav, signal) => {
   // A breath, then more speech before the first clip's text came back: one utterance of two clips.
   const before = finals.length;
   for (let i = 0; i < 10; i++) sp.push(loud());
-  for (let i = 0; i < 13; i++) sp.push(quiet());
+  for (let i = 0; i < sp.pauseBlocks; i++) sp.push(quiet());
   for (let i = 0; i < 10; i++) sp.push(loud());
-  for (let i = 0; i < 20; i++) sp.push(quiet());
+  for (let i = 0; i < 30; i++) sp.push(quiet());
   await waitFor(() => finals.length > before);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(finals.length, before + 1, 'joined, not two'); assert.match(finals.at(-1), /^words\d+ words\d+$/); checks++;
@@ -143,7 +189,7 @@ const recognize = async (wav, signal) => {
   const k = finals.length, c0 = clips.length;
   sp.hold();
   for (let i = 0; i < 30; i++) sp.push(loud());
-  for (let i = 0; i < 26; i++) sp.push(quiet());
+  for (let i = 0; i < sp.heldPauseBlocks + 1; i++) sp.push(quiet());
   await waitFor(() => finals.length > k);
   assert.match(finals.at(-1), /^words\d+$/, 'the first sentence, while still held');
   const g = partials.length;
@@ -197,7 +243,7 @@ assert.equal(atob(UI.wave([new Int16Array([1, -1])])).length, 48); checks++;
     const sp = new UI.Speech(recognize, { final: (t) => finals.push(t), partial: (sure, guess) => partials.push({ sure, guess }) });
     sp.hold();
     await feed(sp, 30, loud);
-    await feed(sp, 26, quiet); // a real pause: sentence one is sent
+    await feed(sp, sp.heldPauseBlocks + 1, quiet); // a real pause: sentence one is sent
     await feed(sp, 40, loud); // sentence two, previewed live
     const live = partials.at(-1).guess;
     assert.match(live, /live\d+$/, 'the second sentence is previewed');
@@ -227,7 +273,7 @@ assert.equal(atob(UI.wave([new Int16Array([1, -1])])).length, 48); checks++;
     const partials = [];
     const sp = new UI.Speech(recognize, { final: () => {}, partial: (sure, guess) => partials.push({ sure, guess }) });
     await feed(sp, 40, loud);
-    await feed(sp, 7, quiet); // early start at 6 quiet blocks, clip still open
+    await feed(sp, sp.pauseBlocks - 6, quiet); // early start at pauseBlocks - 7 quiet blocks, clip still open
     assert.equal(partials.at(-1).guess, 'the whole clip', 'the early text is the preview at the pause');
     slow.resolve('the whole');
     await tick();
@@ -264,15 +310,15 @@ assert.equal(atob(UI.wave([new Int16Array([1, -1])])).length, 48); checks++;
       return n === 1 ? new Promise((_, rej) => setTimeout(() => rej(new Error('Whisper hiccup')), 20)) : Promise.resolve('kept words');
     }, { final: (t) => finals.push(t), error: (e) => errors.push(e.message) });
     for (let i = 0; i < 10; i++) sp.push(loud());
-    for (let i = 0; i < 13; i++) sp.push(quiet()); // clip one, its text still out
+    for (let i = 0; i < sp.pauseBlocks; i++) sp.push(quiet()); // clip one, its text still out
     for (let i = 0; i < 10; i++) sp.push(loud()); // speech again: one utterance
-    for (let i = 0; i < 20; i++) sp.push(quiet());
+    for (let i = 0; i < 30; i++) sp.push(quiet());
     await waitFor(() => finals.length || errors.length > 1);
     await new Promise((r) => setTimeout(r, 40));
     assert.deepEqual(finals, ['kept words']); assert.deepEqual(errors, ['Whisper hiccup']);
     const sp2 = new UI.Speech(() => Promise.reject(new Error('Whisper down')), { final: (t) => finals.push(t), error: (e) => errors.push(e.message) });
     for (let i = 0; i < 10; i++) sp2.push(loud());
-    for (let i = 0; i < 20; i++) sp2.push(quiet());
+    for (let i = 0; i < 30; i++) sp2.push(quiet());
     await waitFor(() => errors.length > 1);
     assert.deepEqual(finals, ['kept words'], 'no final when nothing came back'); assert.equal(errors.at(-1), 'Whisper down');
     checks++;
@@ -288,7 +334,8 @@ assert.equal(atob(UI.wave([new Int16Array([1, -1])])).length, 48); checks++;
     const sp = new UI.Speech(recognize, { final: (t) => finals.push(t), partial: () => {} });
     sp.partialMaxBlocks = 60;
     for (let i = 0; i < 30; i++) { for (let k = 0; k < 5; k++) sp.push(loud()); for (let k = 0; k < 3; k++) sp.push(quiet()); await tick(); }
-    for (let i = 0; i < 20; i++) sp.push(quiet());
+    // (The trailing silence can itself pass the partial limit and be cut once, hence two pauses' worth.)
+    for (let i = 0; i < sp.pauseBlocks * 2 + 10; i++) sp.push(quiet());
     await waitFor(() => finals.length);
     await tick();
     const sent = calls.filter((c) => c.kind !== "partial" && !c.signal.aborted);
@@ -303,7 +350,7 @@ assert.equal(atob(UI.wave([new Int16Array([1, -1])])).length, 48); checks++;
     sp2.maxBlocks = 100;
     for (let k = 0; k < 4; k++) sp2.push(loud());
     for (let i = 0; i < 75; i++) { sp2.push(loud()); sp2.push(loud()); sp2.push(loud()); sp2.push(quiet()); }
-    for (let i = 0; i < 20; i++) sp2.push(quiet());
+    for (let i = 0; i < 30; i++) sp2.push(quiet());
     await waitFor(() => finals2.length);
     await tick();
     const total = b.calls.filter((c) => c.kind !== "partial" && !c.signal.aborted).reduce((k, c) => k + c.blocks, 0);
@@ -319,11 +366,53 @@ assert.equal(atob(UI.wave([new Int16Array([1, -1])])).length, 48); checks++;
     const sp = new UI.Speech(recognize, { final: (t) => finals.push(t), partial: () => {} });
     sp.hold();
     await feed(sp, 30, loud);
-    await feed(sp, 26, quiet);
+    await feed(sp, sp.heldPauseBlocks + 1, quiet);
     await feed(sp, 40, quiet); // still holding the key
     await sp.release();
     assert.deepEqual(finals, ['The sentence.']);
     assert.equal(calls.filter((c) => c.kind !== 'partial').length, 1, 'only the sentence went to Whisper');
+    checks++;
+  }
+
+  // 8. Less clipped. (a) Pre-roll: the 600 ms up to the start are in the clip, so a soft first
+  //    syllable (under the threshold) is not cut. (b) A 300 ms gap inside a phrase (a stop
+  //    consonant, a breath) does not split it; pauseBlocks of quiet does. (c) A quiet microphone
+  //    (speech at RMS 300 over a floor of 40, under the old fixed 380) still starts an utterance.
+  {
+    const { calls, recognize } = lab((c) => c.resolve(c.kind === 'partial' ? '' : 'w'));
+    const finals = [];
+    const sp = new UI.Speech(recognize, { final: (t) => finals.push(t), partial: () => {} });
+    assert.ok(sp.preRollBlocks * 20 >= 500 && sp.pauseBlocks * 20 >= 400 && sp.pauseBlocks * 20 <= 500, 'pre-roll 500 ms+, pause 400-500 ms');
+    const soft = () => Int16Array.from({ length: BLOCK }, (_, i) => (i % 2 ? 150 : -150));
+    await feed(sp, 40, quiet);
+    await feed(sp, 10, soft); // a soft onset, not yet speech
+    await feed(sp, 20, loud);
+    await feed(sp, 15, quiet); // a 300 ms gap: the same clip
+    await feed(sp, 20, loud);
+    await feed(sp, sp.pauseBlocks, quiet);
+    await waitFor(() => finals.length);
+    const sent = calls.filter((c) => c.kind !== 'partial' && !c.signal.aborted);
+    assert.equal(sent.length, 1, `one clip: ${sent.map((c) => c.blocks)}`);
+    // (The early start at pauseBlocks - 7 quiet blocks is the clip's text: the pause ended it.)
+    assert.equal(sent[0].blocks, sp.preRollBlocks + 16 + 15 + 20 + sp.pauseBlocks - 7, 'the pre-roll and soft onset kept');
+    assert.equal(sent[0].kind, 'early');
+    const hum = () => Int16Array.from({ length: BLOCK }, (_, i) => (i % 2 ? 40 : -40));
+    const quietMic = () => Int16Array.from({ length: BLOCK }, (_, i) => (i % 2 ? 300 : -300));
+    const q = lab((c) => c.resolve(c.kind === 'partial' ? '' : 'quiet words'));
+    const finals2 = [];
+    const sp2 = new UI.Speech(q.recognize, { final: (t) => finals2.push(t), partial: () => {} });
+    await feed(sp2, 50, hum);
+    assert.ok(sp2.floor.threshold < 300, `threshold ${sp2.floor.threshold} under quiet speech`);
+    await feed(sp2, 30, quietMic);
+    await feed(sp2, sp2.pauseBlocks + 2, hum);
+    await waitFor(() => finals2.length);
+    assert.deepEqual(finals2, ['quiet words']);
+    // …but the floor still follows a noisy room: a steady fan at 600 is not speech.
+    const fan = () => Int16Array.from({ length: BLOCK }, (_, i) => (i % 2 ? 600 : -600));
+    const f3 = new UI.NoiseFloor();
+    let heardFan = 0;
+    for (let i = 0; i < 100; i++) heardFan += f3.loud(fan()) && i >= 50 ? 1 : 0; // within a second, it is the floor
+    assert.ok(heardFan === 0 && !f3.loud(fan()) && f3.loud(loud()), `fan ${heardFan} blocks loud after 1 s, threshold ${f3.threshold}`);
     checks++;
   }
 
@@ -437,6 +526,8 @@ assert.ok(r.events.some((e) => e.type === 'tool' && /no Ankr window is open/.tes
   const fire = async () => { for (const f of [...handlers]) f(); await new Promise((r) => setTimeout(r, 20)); };
   // No deviceId asked for: the browser opens the OS default.
   assert.equal(opened.length, 1); assert.equal(opened[0].audio.deviceId, undefined); checks++;
+  // Gain control on (a quiet microphone evened out), with echo cancellation and noise suppression.
+  assert.deepEqual([opened[0].audio.autoGainControl, opened[0].audio.echoCancellation, opened[0].audio.noiseSuppression], [true, true, true]); checks++;
   const [pcm, meter] = [...sources[0].to];
   assert.ok(pcm && meter && handlers.size === 1); checks++;
   // A device appears or goes but the default stays: nothing reopens.

@@ -54,23 +54,41 @@ export function wave(blocks: Int16Array[], rate = RATE): string {
 // ───────── voice activity (speech.js NoiseFloor, Speech) ─────────
 
 /**
- * Learn the quiet end of the last second (fan noise just under the old cutoff included). Never
- * learn from a loud block, and never raise the threshold without bound.
+ * Learn the quiet end of the last second (fan noise just under the old cutoff included), and call
+ * a block speech when it is clearly over it (`ratio`, about 8 dB). Relative, so a quiet microphone
+ * still registers: the bounds only keep a dead-silent line from hearing a breath (`min`, about
+ * -44 dBFS) and a noisy room from needing a shout (`max`). The floor learns from quiet blocks only;
+ * but noise that is louder than the threshold all along (a fan switched on) would never be quiet,
+ * so the quietest blocks of the last 2 s, loud or not, raise it too: speech always dips between
+ * words within 2 s, steady noise does not.
  */
 export class NoiseFloor {
   samples = new Uint16Array(50);
   index = 0;
-  threshold = 380;
+  private recent = new Uint16Array(100);
+  private seen = 0;
+  min = 200;
+  max = 1000;
+  ratio = 2.5;
+  threshold = 200;
   level = 0;
   loud(block: Int16Array) {
     let power = 0;
     for (let i = 0; i < block.length; i++) power += block[i] * block[i];
     const rms = Math.sqrt(power / block.length);
     this.level = rms;
+    this.recent[this.seen++ % this.recent.length] = Math.min(65535, rms);
+    if (this.seen % 10 === 0 && this.seen >= 50) {
+      const floor = this.recent.slice(0, Math.min(this.seen, this.recent.length)).sort()[4];
+      if (floor > this.threshold) this.threshold = Math.min(this.max, floor * this.ratio);
+    }
     const loud = rms > this.threshold;
     if (!loud) {
       this.samples[this.index++ % this.samples.length] = rms;
-      if (this.index % 10 === 0) this.threshold = Math.min(650, Math.max(380, this.samples.slice().sort()[9] * 1.65));
+      if (this.index % 10 === 0) {
+        const heard = this.samples.slice(0, Math.min(this.index, this.samples.length)).sort();
+        this.threshold = Math.min(this.max, Math.max(this.min, heard[Math.floor(heard.length / 5)] * this.ratio));
+      }
     }
     return loud;
   }
@@ -156,8 +174,8 @@ export class VoiceQueue {
 type Recognize = (wavBase64: string, signal: AbortSignal, kind: 'final' | 'early' | 'partial') => Promise<string>;
 
 /**
- * Speech from 20 ms blocks: 4 loud blocks in a row start an utterance (with the 280 ms before it
- * kept), a pause ends a clip. Whisper starts early, on a short pause (if the pause ends the clip,
+ * Speech from 20 ms blocks: 4 loud blocks in a row start an utterance (with the 600 ms up to then
+ * kept, so the first syllable, softer than the rest, is not cut), a pause ends a clip. Whisper starts early, on a short pause (if the pause ends the clip,
  * its text is ready sooner), and every 300 ms of speech for a live partial transcript.
  *
  * Held (push to talk), everything is speech until release, but a real pause still ends a clip once
@@ -193,10 +211,13 @@ export class Speech {
   private pending?: { controller: AbortController; result: Promise<string | void>; timeout?: unknown };
   private partialRequest?: { controller: AbortController };
   readonly queue = new VoiceQueue(() => this.preview(), (e) => this.hooks.error?.(e));
-  /** Blocks of quiet that end a clip. */
-  pauseBlocks = 13;
+  /** Blocks kept from before an utterance starts (the 4 loud blocks that start it included). */
+  preRollBlocks = 30;
+  /** Blocks of quiet that end a clip (440 ms): a breath or a word's stop consonant is shorter, so a
+   *  phrase is not split mid-way (each clip is transcribed without the others' context). */
+  pauseBlocks = 22;
   /** Blocks of quiet that end a clip while held: a real pause between sentences, not a breath. */
-  heldPauseBlocks = 25;
+  heldPauseBlocks = 35;
   /** Longest clip (in blocks) a live partial is asked for: each one sends the clip so far again.
    *  A clip this long ends at the next gap between words (the utterance goes on in a new clip). */
   partialMaxBlocks = 500;
@@ -207,7 +228,7 @@ export class Speech {
   constructor(recognize: Recognize, hooks: Speech['hooks']) { this.recognize = recognize; this.hooks = hooks; }
 
   /** Push-to-talk: everything until release() is speech, whatever the noise floor says. The last
-   *  280 ms already heard (hands-free listening) are kept: the first syllable often comes with the key. */
+   *  600 ms already heard (hands-free listening) are kept: the first syllable often comes with the key. */
   hold() { this.held = true; this.heldClips = 0; if (!this.active) this.begin(this.parts); }
   /** Released: the clip so far is the end of the utterance. Resolves once its text is in (final). */
   release(): Promise<void> {
@@ -234,7 +255,7 @@ export class Speech {
     const loud = raw || this.held;
     this.parts.push(block);
     if (!this.active) {
-      if (this.parts.length > 14) this.parts.shift();
+      if (this.parts.length > this.preRollBlocks) this.parts.shift();
       this.loud = loud ? this.loud + 1 : 0;
       if (this.loud >= 4) this.begin(this.parts);
       return;
@@ -402,7 +423,9 @@ export class Dictation {
    * OS has as its default microphone right now (each dictation opens it afresh).
    */
   private async open() {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    // Gain control evens out a quiet or distant microphone (Whisper and the noise floor both do
+    // better at a steady level); noise suppression keeps fans and hum from reading as speech.
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     // Labels and groupIds are only filled once access is granted, so this is read after opening.
     const device = await defaultInput();
     return { stream, device };
